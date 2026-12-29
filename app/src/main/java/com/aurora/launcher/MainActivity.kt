@@ -153,6 +153,7 @@ class MainActivity : AppCompatActivity() {
         buildControlCenter()
 
         findViewById<TextView>(R.id.btnMenu).apply {
+            contentDescription = "Open Control Center"
             setOnClickListener { toggleControlPanel() }
             setOnFocusChangeListener { view, hasFocus -> view.applyTvOSFocus(hasFocus, 1.08f) }
         }
@@ -379,7 +380,7 @@ class MainActivity : AppCompatActivity() {
         profileRow.addView(profileButton, LinearLayout.LayoutParams(0, dp(48), 1f))
         val editButton = panelButton("✎", active = false, minHeight = 48) {
             renameProfile(activeProfileId)
-        }
+        }.apply { contentDescription = "Edit profile name" }
         val editParams = LinearLayout.LayoutParams(dp(54), dp(48)).apply {
             marginStart = dp(8)
         }
@@ -387,10 +388,16 @@ class MainActivity : AppCompatActivity() {
         controlPanelContent.addView(profileRow)
 
         addPanelGridRow(
-            panelButton("Auto-Rotate Wallpaper\n${if (autoRotateEnabled()) "ON" else "OFF"}") {
+            panelButton(
+                "Auto-Rotate Wallpaper\n${if (autoRotateEnabled()) "ON" else "OFF"}",
+                active = autoRotateEnabled()
+            ) {
                 setAutoRotateEnabled(!autoRotateEnabled())
             },
-            panelButton("Kids / Guest PIN Lock\n${if (pinLockEnabled()) "ON" else "OFF"}") {
+            panelButton(
+                "Kids / Guest PIN Lock\n${if (pinLockEnabled()) "ON" else "OFF"}",
+                active = pinLockEnabled()
+            ) {
                 togglePinLock()
             }
         )
@@ -400,7 +407,7 @@ class MainActivity : AppCompatActivity() {
                 closeControlPanel(restoreDockFocus = false)
                 startAmbientMode()
             },
-            panelButton("Sleep Timer\n${sleepLabel(sleepMinutes)}") {
+            panelButton("Sleep Timer\n${sleepLabel(sleepMinutes)}", active = sleepMinutes > 0) {
                 cycleSleepTimer()
             }
         )
