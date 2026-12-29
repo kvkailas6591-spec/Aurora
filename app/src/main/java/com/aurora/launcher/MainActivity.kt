@@ -73,6 +73,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlScrim: View
     private lateinit var controlPanel: ScrollView
     private lateinit var controlPanelContent: LinearLayout
+    private lateinit var welcomeCard: View
     private lateinit var welcomeOverlay: View
     private lateinit var tvGreeting: TextView
     private lateinit var tvWelcomeGreeting: TextView
@@ -86,6 +87,7 @@ class MainActivity : AppCompatActivity() {
     private var sleepRunnable: Runnable? = null
     private var rotationRunnable: Runnable? = null
     private var welcomeRunnable: Runnable? = null
+    private var welcomeOverlayRunnable: Runnable? = null
     private var permissionRequestStarted = false
     private var permissionPromptedThisSession = false
     private var activityResumed = false
@@ -139,6 +141,7 @@ class MainActivity : AppCompatActivity() {
         controlScrim = findViewById(R.id.controlScrim)
         controlPanel = findViewById(R.id.controlPanel)
         controlPanelContent = findViewById(R.id.controlPanelContent)
+        welcomeCard = findViewById(R.id.welcomeCard)
         welcomeOverlay = findViewById(R.id.welcomeOverlay)
         tvGreeting = findViewById(R.id.tvGreeting)
         tvWelcomeGreeting = findViewById(R.id.tvWelcomeGreeting)
@@ -146,6 +149,7 @@ class MainActivity : AppCompatActivity() {
         tvFocusedApp = findViewById(R.id.tvFocusedApp)
         rvDock = findViewById(R.id.rvDock)
         gridApps = findViewById(R.id.gridApps)
+        showWelcomeOverlay()
 
         initializeProfilesAndApps()
         configureAppRows()
@@ -167,6 +171,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        showWelcomeOverlay()
         updateGreeting()
         resetIdleTimers()
         loadWallpaperFromPreferences()
@@ -185,6 +190,8 @@ class MainActivity : AppCompatActivity() {
         cancelIdleTimers()
         cancelWallpaperRotation()
         welcomeRunnable?.let(handler::removeCallbacks)
+        welcomeOverlayRunnable?.let(handler::removeCallbacks)
+        welcomeOverlay.animate().cancel()
         if (screenReceiverRegistered) unregisterReceiver(screenOnReceiver)
         bgVideo.stopPlayback()
         super.onDestroy()
@@ -826,15 +833,15 @@ class MainActivity : AppCompatActivity() {
     private fun showWelcome() {
         updateGreeting()
         welcomeRunnable?.let(handler::removeCallbacks)
-        welcomeOverlay.animate().cancel()
-        welcomeOverlay.visibility = View.VISIBLE
-        welcomeOverlay.alpha = 0f
-        welcomeOverlay.scaleX = 0.97f
-        welcomeOverlay.scaleY = 0.97f
-        welcomeOverlay.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).start()
+        welcomeCard.animate().cancel()
+        welcomeCard.visibility = View.VISIBLE
+        welcomeCard.alpha = 0f
+        welcomeCard.scaleX = 0.97f
+        welcomeCard.scaleY = 0.97f
+        welcomeCard.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(260).start()
         welcomeRunnable = Runnable {
-            welcomeOverlay.animate().alpha(0f).setDuration(420)
-                .withEndAction { welcomeOverlay.visibility = View.GONE }
+            welcomeCard.animate().alpha(0f).setDuration(420)
+                .withEndAction { welcomeCard.visibility = View.GONE }
                 .start()
         }
         handler.postDelayed(welcomeRunnable!!, 2_500L)
@@ -843,12 +850,28 @@ class MainActivity : AppCompatActivity() {
     private fun dismissWelcome() {
         welcomeRunnable?.let(handler::removeCallbacks)
         welcomeRunnable = null
-        if (welcomeOverlay.visibility == View.VISIBLE) {
-            welcomeOverlay.animate().cancel()
-            welcomeOverlay.animate().alpha(0f).setDuration(160)
-                .withEndAction { welcomeOverlay.visibility = View.GONE }
+        if (welcomeCard.visibility == View.VISIBLE) {
+            welcomeCard.animate().cancel()
+            welcomeCard.animate().alpha(0f).setDuration(160)
+                .withEndAction { welcomeCard.visibility = View.GONE }
                 .start()
         }
+    }
+
+    private fun showWelcomeOverlay() {
+        welcomeOverlayRunnable?.let(handler::removeCallbacks)
+        welcomeOverlay.animate().cancel()
+        welcomeOverlay.alpha = 1f
+        welcomeOverlay.visibility = View.VISIBLE
+        welcomeOverlayRunnable = Runnable {
+            welcomeOverlay.animate().alpha(0f).setDuration(600L)
+                .withEndAction {
+                    welcomeOverlay.visibility = View.GONE
+                    welcomeOverlay.alpha = 1f
+                }
+                .start()
+        }
+        handler.postDelayed(welcomeOverlayRunnable!!, 10_000L)
     }
 
     private fun registerScreenReceiver() {
