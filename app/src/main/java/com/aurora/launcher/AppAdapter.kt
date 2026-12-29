@@ -14,7 +14,7 @@ import androidx.recyclerview.widget.RecyclerView
 class AppAdapter(
     private val apps: List<ResolveInfo>,
     private val onAppFocused: (String) -> Unit,
-    private val onAppClicked: (ResolveInfo) -> Unit,
+    private val onAppClicked: (ResolveInfo, View) -> Unit,
     private val onAddAppClicked: () -> Unit,
     private val includeAddTile: Boolean = false
 ) : RecyclerView.Adapter<AppAdapter.AppVH>() {
@@ -87,7 +87,7 @@ class AppAdapter(
                 onAppFocused(label)
             }
         }
-        holder.itemView.setOnClickListener { onAppClicked(info) }
+        holder.itemView.setOnClickListener { onAppClicked(info, holder.itemView) }
     }
 
     override fun getItemCount(): Int = apps.size + if (includeAddTile) 1 else 0
