@@ -13,39 +13,45 @@ object WallpaperManagerHelper {
     const val MODE_ANIMATED = "animated"
     const val MODE_STATIC = "static"
 
-    fun mode(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_MODE, MODE_VIDEO) ?: MODE_VIDEO
+    fun mode(context: Context, profileId: String): String {
+        val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val legacyValue = if (profileId == "kailash") preferences.getString(KEY_MODE, null) else null
+        return preferences.getString(key(KEY_MODE, profileId), legacyValue) ?: MODE_VIDEO
+    }
 
-    fun setMode(context: Context, mode: String) {
+    fun setMode(context: Context, mode: String, profileId: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MODE, mode)
+            .putString(key(KEY_MODE, profileId), mode)
             .apply()
     }
 
-    fun saveStaticWallpaper(context: Context, uri: Uri) {
+    fun saveStaticWallpaper(context: Context, uri: Uri, profileId: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MODE, MODE_STATIC)
-            .putString(KEY_STATIC_URI, uri.toString())
+            .putString(key(KEY_MODE, profileId), MODE_STATIC)
+            .putString(key(KEY_STATIC_URI, profileId), uri.toString())
             .apply()
     }
 
-    fun saveLiveWallpaper(context: Context, uri: Uri) {
+    fun saveLiveWallpaper(context: Context, uri: Uri, profileId: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_MODE, MODE_VIDEO)
-            .putString(KEY_URI, uri.toString())
+            .putString(key(KEY_MODE, profileId), MODE_VIDEO)
+            .putString(key(KEY_URI, profileId), uri.toString())
             .apply()
     }
 
-    fun staticWallpaperUri(context: Context): Uri? {
-        val value = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_STATIC_URI, null) ?: return null
+    fun staticWallpaperUri(context: Context, profileId: String): Uri? {
+        val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val legacyValue = if (profileId == "kailash") preferences.getString(KEY_STATIC_URI, null) else null
+        val value = preferences.getString(key(KEY_STATIC_URI, profileId), legacyValue) ?: return null
         return Uri.parse(value)
     }
 
-    fun savedVideoUri(context: Context): Uri? {
-        val value = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_URI, null) ?: return null
+    fun savedVideoUri(context: Context, profileId: String): Uri? {
+        val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val legacyValue = if (profileId == "kailash") preferences.getString(KEY_URI, null) else null
+        val value = preferences.getString(key(KEY_URI, profileId), legacyValue) ?: return null
         return Uri.parse(value)
     }
+
+    private fun key(base: String, profileId: String): String = "${base}_$profileId"
 }
