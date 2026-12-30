@@ -74,7 +74,7 @@ class AppAdapter(
         cornerRadius = 20f * view.resources.displayMetrics.density
         setStroke(
             view.resources.displayMetrics.density.toInt().coerceAtLeast(1),
-            0x55FFFFFF
+            0x55FFFFFF.toInt()
         )
     }
 
