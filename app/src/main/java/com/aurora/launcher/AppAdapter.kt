@@ -69,7 +69,7 @@ class AppAdapter(
 
     private fun cardBackground(view: View) = GradientDrawable(
         GradientDrawable.Orientation.TL_BR,
-        intArrayOf(0x38FFFFFF, 0x18141418, 0x80141418)
+        intArrayOf(0x38FFFFFF, 0x18141418, 0x80141418.toInt())
     ).apply {
         cornerRadius = 20f * view.resources.displayMetrics.density
         setStroke(
