@@ -12,10 +12,8 @@ import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.net.ConnectivityManager
 import android.media.MediaPlayer
 import android.net.Uri
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -79,10 +77,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var welcomeCard: View
     private lateinit var welcomeOverlay: View
     private lateinit var welcomeOverlayText: TextView
+    private lateinit var welcomeOverlayName: TextView
     private lateinit var tvGreeting: TextView
     private lateinit var tvWelcomeGreeting: TextView
     private lateinit var tvWelcomeName: TextView
     private lateinit var tvFocusedApp: TextView
+    private lateinit var btnProfile: TextView
     private lateinit var rvDock: RecyclerView
     private lateinit var gridApps: RecyclerView
 
@@ -94,36 +94,25 @@ class MainActivity : AppCompatActivity() {
     private var welcomeOverlayRunnable: Runnable? = null
     private var sleepTimerButton: TextView? = null
     private var permissionRequestStarted = false
-    private var permissionPromptedThisSession = false
     private var activityResumed = false
     private var controlPanelOpen = false
     private var ambientMode = false
     private var screenReceiverRegistered = false
     private var activeProfileId = "kailash"
     private var allApps: List<ResolveInfo> = emptyList()
+    private var lastInteractionAtMillis = 0L
+    private var consumeAppConfirmKeyUp = false
 
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_ON) {
                 wakeFromAmbientOrSleep()
+                resetIdleTimers()
                 showWelcome()
                 showWelcomeOverlay()
             }
         }
     }
-
-    private val storagePermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
-            permissionRequestStarted = false
-            val granted = results.values.any { it } ||
-                hasVideoPermission()
-            if (granted) {
-                loadWallpaperFromPreferences()
-            } else {
-                showWallpaperFallback()
-                showToast("Video access denied; using the animated wallpaper")
-            }
-        }
 
     private val pickImageLauncher =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -131,6 +120,17 @@ class MainActivity : AppCompatActivity() {
                 persistUriPermission(uri)
                 WallpaperManagerHelper.saveStaticWallpaper(this, uri, activeProfileId)
                 applyStaticWallpaper(uri)
+            }
+        }
+
+    private val videoPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            permissionRequestStarted = false
+            if (results.values.any { it } || hasVideoPermission()) {
+                loadWallpaperFromPreferences()
+                scheduleWallpaperRotation()
+            } else {
+                showWallpaperFallback()
             }
         }
 
@@ -150,10 +150,12 @@ class MainActivity : AppCompatActivity() {
         welcomeCard = findViewById(R.id.welcomeCard)
         welcomeOverlay = findViewById(R.id.welcomeOverlay)
         welcomeOverlayText = findViewById(R.id.welcomeOverlayText)
+        welcomeOverlayName = findViewById(R.id.welcomeOverlayName)
         tvGreeting = findViewById(R.id.tvGreeting)
         tvWelcomeGreeting = findViewById(R.id.tvWelcomeGreeting)
         tvWelcomeName = findViewById(R.id.tvWelcomeName)
         tvFocusedApp = findViewById(R.id.tvFocusedApp)
+        btnProfile = findViewById(R.id.btnProfile)
         rvDock = findViewById(R.id.rvDock)
         gridApps = findViewById(R.id.gridApps)
         initializeProfilesAndApps()
@@ -161,16 +163,8 @@ class MainActivity : AppCompatActivity() {
         updateGreeting()
         buildControlCenter()
 
-        findViewById<TextView>(R.id.btnInputs).apply {
-            setOnClickListener { openInputDisplaySettings() }
-            setOnFocusChangeListener { view, focused -> view.applyTvOSFocus(focused, 1.05f) }
-        }
-        findViewById<TextView>(R.id.btnWifi).apply {
-            setOnClickListener { openWifiSettings() }
-            setOnFocusChangeListener { view, focused -> view.applyTvOSFocus(focused, 1.05f) }
-        }
-        findViewById<TextView>(R.id.btnHome).apply {
-            setOnClickListener { returnToHome() }
+        btnProfile.apply {
+            setOnClickListener { showProfileManager() }
             setOnFocusChangeListener { view, focused -> view.applyTvOSFocus(focused, 1.05f) }
         }
         findViewById<View>(R.id.btnMenu).apply {
@@ -183,17 +177,17 @@ class MainActivity : AppCompatActivity() {
         registerScreenReceiver()
         showWelcome()
         rvDock.requestFocus()
-        if (savedInstanceState == null) showWelcomeOverlay()
     }
 
     override fun onResume() {
         super.onResume()
         activityResumed = true
         updateGreeting()
-        updateTopBarWifiStatus()
+        wakeFromAmbientOrSleep()
         resetIdleTimers()
         loadWallpaperFromPreferences()
         scheduleWallpaperRotation()
+        showWelcomeOverlay()
     }
 
     override fun onPause() {
@@ -212,22 +206,44 @@ class MainActivity : AppCompatActivity() {
         welcomeOverlay.animate().cancel()
         sleepTimerButton = null
         if (screenReceiverRegistered) unregisterReceiver(screenOnReceiver)
-        bgVideo.stopPlayback()
+        stopVideo()
         super.onDestroy()
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_UP && consumeAppConfirmKeyUp &&
+            event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER)
+        ) {
+            consumeAppConfirmKeyUp = false
+            return true
+        }
         if (event.action == KeyEvent.ACTION_DOWN) {
-            if (welcomeOverlay.visibility == View.VISIBLE && isWelcomeSkipKey(event.keyCode)) {
+            lastInteractionAtMillis = System.currentTimeMillis()
+            if (welcomeOverlay.visibility == View.VISIBLE) {
                 dismissWelcomeOverlay()
+                resetIdleTimers()
                 return true
             }
             dismissWelcome()
             wakeFromAmbientOrSleep()
             resetIdleTimers()
-            if (event.keyCode == KeyEvent.KEYCODE_MENU ||
-                event.keyCode == KeyEvent.KEYCODE_SETTINGS
+            val focusedApp = currentFocus?.tag as? ResolveInfo
+            if (!consumeAppConfirmKeyUp && event.isLongPress &&
+                event.keyCode in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER) &&
+                focusedApp != null
             ) {
+                showQuickAppMenu(focusedApp)
+                consumeAppConfirmKeyUp = true
+                return true
+            }
+            if (event.repeatCount == 0 &&
+                (event.keyCode == KeyEvent.KEYCODE_MENU ||
+                    event.keyCode == KeyEvent.KEYCODE_SETTINGS)
+            ) {
+                if (event.keyCode == KeyEvent.KEYCODE_MENU && focusedApp != null) {
+                    showQuickAppMenu(focusedApp)
+                    return true
+                }
                 toggleControlPanel()
                 return true
             }
@@ -235,18 +251,9 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun isWelcomeSkipKey(keyCode: Int): Boolean = keyCode in setOf(
-        KeyEvent.KEYCODE_DPAD_UP,
-        KeyEvent.KEYCODE_DPAD_DOWN,
-        KeyEvent.KEYCODE_DPAD_LEFT,
-        KeyEvent.KEYCODE_DPAD_RIGHT,
-        KeyEvent.KEYCODE_DPAD_CENTER,
-        KeyEvent.KEYCODE_ENTER,
-        KeyEvent.KEYCODE_BACK
-    )
-
     override fun onUserInteraction() {
         super.onUserInteraction()
+        lastInteractionAtMillis = System.currentTimeMillis()
         dismissWelcome()
         wakeFromAmbientOrSleep()
         resetIdleTimers()
@@ -287,13 +294,17 @@ class MainActivity : AppCompatActivity() {
                 .putString(KEY_APP_ORDER, allApps.joinToString("|") { it.activityInfo.packageName })
                 .apply()
         }
-        val pinnedKey = profilePinnedKey(activeProfileId)
-        if (!preferences.contains(pinnedKey)) {
-            val oldPinned = appPreferences.getStringSet(KEY_PINNED_APPS, null)
-            val defaultPinned = oldPinned?.toSet()
-                ?: allApps.take(8).mapTo(mutableSetOf()) { it.activityInfo.packageName }
-            preferences.edit().putStringSet(pinnedKey, defaultPinned).apply()
+        val oldPinned = appPreferences.getStringSet(KEY_PINNED_APPS, null)
+        val defaultPinned = oldPinned?.toSet()
+            ?: allApps.take(8).mapTo(mutableSetOf()) { it.activityInfo.packageName }
+        val profileEditor = preferences.edit()
+        ids.forEach { id ->
+            val pinnedKey = profilePinnedKey(id)
+            if (!preferences.contains(pinnedKey)) {
+                profileEditor.putStringSet(pinnedKey, defaultPinned)
+            }
         }
+        profileEditor.apply()
     }
 
     private fun configureAppRows() {
@@ -322,6 +333,7 @@ class MainActivity : AppCompatActivity() {
         { label -> tvFocusedApp.smoothTitleChange(label) },
         ::animateAndLaunchApp,
         ::showAppsManager,
+        ::showQuickAppMenu,
         includeAddTile
     )
 
@@ -411,110 +423,53 @@ class MainActivity : AppCompatActivity() {
         }
         controlPanelContent.addView(title)
 
-        val columns = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-        }
-        val leftColumn = LinearLayout(this).apply {
+        val controls = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP
         }
-        val powerButton = panelButton("⏻\nPower Off", minHeight = 190) {
-            closeControlPanel(restoreDockFocus = false)
-            showPowerActions()
-        }.apply { textSize = 19f }
-        leftColumn.addView(powerButton, LinearLayout.LayoutParams(dp(205), dp(190)))
-        val inputButton = panelButton("Inputs / Display", minHeight = 66) {
-            closeControlPanel(restoreDockFocus = false)
-            openInputDisplaySettings()
-        }
-        leftColumn.addView(inputButton, LinearLayout.LayoutParams(dp(205), dp(66)).apply {
-            topMargin = dp(8)
-        })
-
-        val rightColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.TOP
-        }
-        val wifiButton = panelButton("Wi-Fi\n${wifiStatus()}", minHeight = 66) {
+        val wifiButton = panelButton("Wi-Fi", minHeight = 66) {
             closeControlPanel(restoreDockFocus = false)
             openWifiSettings()
         }
-        rightColumn.addView(wifiButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(66)
-        ))
         val dndButton = panelButton(dndLabel(), active = isDndEnabled(), minHeight = 66) {
             toggleDoNotDisturb()
         }
-        rightColumn.addView(dndButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(66)
-        ).apply {
-            topMargin = dp(8)
-        })
         val sleepButton = panelButton(
             sleepTimerLabel(),
             active = sleepTimerRemainingMillis() > 0,
             minHeight = 66
-        ) {
-            cycleSleepTimer()
-        }
+        ) { showSleepTimerOptions() }
         sleepTimerButton = sleepButton
-        rightColumn.addView(sleepButton, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(66)
-        ).apply {
-            topMargin = dp(8)
-        })
-        columns.addView(leftColumn)
-        columns.addView(rightColumn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-            marginStart = dp(10)
-        })
-        controlPanelContent.addView(columns)
-
-        val accessories = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+        val screenButton = panelButton("Screen Off / Sleep", minHeight = 66) {
+            closeControlPanel(restoreDockFocus = false)
+            enterSleepMode()
         }
-        val accessoryButtons = listOf(
-            Triple("Bluetooth / Accessories", R.drawable.ic_gamepad) {
-                if (!openSystemSetting(Settings.ACTION_BLUETOOTH_SETTINGS) &&
-                    !openSystemSetting(Settings.ACTION_SETTINGS)
-                ) {
-                    showToast("Bluetooth settings are unavailable")
-                }
-            },
-            Triple("Accessibility", R.drawable.ic_accessibility) {
-                if (!openSystemSetting(Settings.ACTION_ACCESSIBILITY_SETTINGS) &&
-                    !openSystemSetting(Settings.ACTION_SETTINGS)
-                ) {
-                    showToast("Accessibility settings are unavailable")
-                }
-            },
-            Triple("Security / Privacy", R.drawable.ic_lock) {
-                if (!openSystemSetting(Settings.ACTION_SECURITY_SETTINGS) &&
-                    !openSystemSetting(Settings.ACTION_PRIVACY_SETTINGS) &&
-                    !openSystemSetting(Settings.ACTION_SETTINGS)
-                ) {
-                    showToast("Security settings are unavailable")
-                }
-            },
-            Triple("Search", R.drawable.ic_search) { openSearch() }
-        )
-        accessoryButtons.forEach { (description, icon, action) ->
-            accessories.addView(
-                panelIconButton(description, icon) {
-                    closeControlPanel(restoreDockFocus = false)
-                    action()
-                },
-                LinearLayout.LayoutParams(0, dp(50), 1f)
-            )
+        val wallpaperButton = panelButton(
+            wallpaperModeLabel(),
+            active = WallpaperManagerHelper.mode(this, activeProfileId) ==
+                WallpaperManagerHelper.MODE_VIDEO,
+            minHeight = 66
+        ) {
+            toggleWallpaperMode()
         }
-        controlPanelContent.addView(accessories, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(50)
-        ).apply { topMargin = dp(10) })
+        val settingsButton = panelButton("Settings", minHeight = 66) {
+            closeControlPanel(restoreDockFocus = false)
+            showLauncherPreferences()
+        }
+        val defaultHomeButton = panelButton("Set as Default Launcher", minHeight = 66) {
+            closeControlPanel(restoreDockFocus = false)
+            openHomeAppSettings()
+        }
+        listOf(wifiButton, dndButton, sleepButton, screenButton, wallpaperButton,
+            settingsButton, defaultHomeButton).forEachIndexed { index, button ->
+            controls.addView(button, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(66)
+            ).apply {
+                if (index > 0) topMargin = dp(8)
+            })
+        }
+        controlPanelContent.addView(controls)
     }
 
     private fun panelButton(
@@ -541,24 +496,6 @@ class MainActivity : AppCompatActivity() {
         }
         setOnClickListener { action() }
     }
-
-    private fun panelIconButton(description: String, icon: Int, action: () -> Unit) =
-        android.widget.ImageButton(this).apply {
-            contentDescription = description
-            setImageResource(icon)
-            imageTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = glassBackground(active = false, circular = true)
-            isFocusable = true
-            isClickable = true
-            setOnFocusChangeListener { view, focused ->
-                view.applyTvOSFocus(focused, 1.05f)
-                background = glassBackground(active = false, focused = focused, circular = true)
-                if (focused) view.playSoundEffect(SoundEffectConstants.CLICK)
-            }
-            setOnClickListener { action() }
-        }
 
     private fun glassBackground(
         active: Boolean,
@@ -732,14 +669,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showLauncherPreferences() {
-        val items = arrayOf("Manage Profiles", "Edit Display Name", "Change 4-Digit PIN")
+        val items = arrayOf(
+            "Manage Profiles",
+            "Edit Display Name",
+            "Wallpapers",
+            "Set as Default Launcher",
+            "Change 4-Digit PIN"
+        )
         AlertDialog.Builder(this)
             .setTitle("Launcher Preferences")
             .setItems(items) { _, selected ->
                 when (selected) {
                     0 -> showProfileManager()
                     1 -> renameProfile(activeProfileId)
-                    2 -> changePin()
+                    2 -> showWallpaperSwitcher()
+                    3 -> openHomeAppSettings()
+                    4 -> changePin()
                 }
             }
             .setNegativeButton("Close", null)
@@ -909,6 +854,8 @@ class MainActivity : AppCompatActivity() {
         tvGreeting.text = "$period, $name"
         tvWelcomeGreeting.text = period
         tvWelcomeName.text = "Welcome back, $name"
+        welcomeOverlayName.text = "Welcome back $name"
+        btnProfile.text = name
     }
 
     private fun showWelcome() {
@@ -940,65 +887,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWelcomeOverlay() {
-        val phrases = listOf(
-            "Welcome back",
-            "തിരികെ സ്വാഗതം",
-            "वापसी पर स्वागत है",
-            "மீண்டும் வருக",
-            "తిరిగి స్వాగతం",
-            "Bienvenido de nuevo",
-            "Bon retour",
-            "Bentornato",
-            "Willkommen zurück",
-            "おかえりなさい",
-            "다시 오신 것을 환영합니다",
-            "欢迎回来",
-            "أهلاً بعودتك",
-            "С возвращением",
-            "Bem-vindo de volta"
-        )
+        updateGreeting()
         welcomeOverlayRunnable?.let(handler::removeCallbacks)
         welcomeOverlay.animate().cancel()
         welcomeOverlay.alpha = 1f
         welcomeOverlay.visibility = View.VISIBLE
         welcomeOverlayText.animate().cancel()
-        welcomeOverlayText.text = phrases.first()
         welcomeOverlayText.alpha = 0f
         welcomeOverlayText.scaleX = 0.95f
         welcomeOverlayText.scaleY = 0.95f
         welcomeOverlayText.animate().alpha(1f).scaleX(1f).scaleY(1f)
             .setDuration(350L).start()
-
-        var phraseIndex = 0
-        welcomeOverlayRunnable = object : Runnable {
-            override fun run() {
-                if (phraseIndex == phrases.lastIndex) {
-                    welcomeOverlay.animate().alpha(0f).setDuration(400L)
-                        .withEndAction {
-                            welcomeOverlay.visibility = View.GONE
-                            welcomeOverlay.alpha = 1f
-                            welcomeOverlayText.alpha = 1f
-                            welcomeOverlayRunnable = null
-                            focusFirstApp()
-                        }
-                        .start()
-                    return
-                }
-                welcomeOverlayText.animate().alpha(0f).setDuration(150L)
-                    .withEndAction {
-                        phraseIndex++
-                        welcomeOverlayText.text = phrases[phraseIndex]
-                        welcomeOverlayText.scaleX = 0.97f
-                        welcomeOverlayText.scaleY = 0.97f
-                        welcomeOverlayText.animate().alpha(1f).scaleX(1f).scaleY(1f)
-                            .setDuration(260L)
-                            .start()
-                    }
-                    .start()
-                handler.postDelayed(this, 430L)
-            }
-        }
-        handler.postDelayed(welcomeOverlayRunnable!!, 430L)
+        welcomeOverlayRunnable = Runnable { dismissWelcomeOverlay() }
+        handler.postDelayed(welcomeOverlayRunnable!!, 4_000L)
     }
 
     private fun dismissWelcomeOverlay() {
@@ -1006,7 +907,7 @@ class MainActivity : AppCompatActivity() {
         welcomeOverlayRunnable = null
         welcomeOverlayText.animate().cancel()
         welcomeOverlay.animate().cancel()
-        welcomeOverlay.animate().alpha(0f).setDuration(400L)
+        welcomeOverlay.animate().alpha(0f).setDuration(600L)
             .withEndAction {
                 welcomeOverlay.visibility = View.GONE
                 welcomeOverlay.alpha = 1f
@@ -1041,7 +942,7 @@ class MainActivity : AppCompatActivity() {
                 when {
                     selected < videos.size -> selectVideoWallpaper(videos[selected].second)
                     selected == videos.size -> selectAnimatedWallpaper()
-                    else -> pickImageLauncher.launch(arrayOf("image/*"))
+                    else -> launchImagePicker()
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -1051,7 +952,6 @@ class MainActivity : AppCompatActivity() {
     private fun selectVideoWallpaper(uri: Uri? = null) {
         val selected = uri ?: discoverVideoPlaylist().firstOrNull()?.second
         if (selected == null) {
-            showToast("No readable MP4 wallpaper found in Download")
             showWallpaperFallback()
             return
         }
@@ -1062,17 +962,45 @@ class MainActivity : AppCompatActivity() {
 
     private fun selectAnimatedWallpaper() {
         WallpaperManagerHelper.setMode(this, WallpaperManagerHelper.MODE_ANIMATED, activeProfileId)
-        stopVideo()
         showAnimatedBackground()
         showToast("Animated Aurora wallpaper enabled")
         scheduleWallpaperRotation()
+    }
+
+    private fun wallpaperModeLabel(): String {
+        val mode = WallpaperManagerHelper.mode(this, activeProfileId)
+        val label = if (mode == WallpaperManagerHelper.MODE_VIDEO) "Live" else "Static"
+        return "Wallpapers\n$label"
+    }
+
+    private fun toggleWallpaperMode() {
+        val mode = WallpaperManagerHelper.mode(this, activeProfileId)
+        if (mode == WallpaperManagerHelper.MODE_VIDEO && !hasVideoPermission()) {
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        if (mode == WallpaperManagerHelper.MODE_VIDEO) {
+            WallpaperManagerHelper.setMode(this, WallpaperManagerHelper.MODE_STATIC, activeProfileId)
+            val staticUri = WallpaperManagerHelper.staticWallpaperUri(this, activeProfileId)
+            if (staticUri != null) applyStaticWallpaper(staticUri) else showAnimatedBackground()
+            cancelWallpaperRotation()
+        } else {
+            WallpaperManagerHelper.setMode(this, WallpaperManagerHelper.MODE_VIDEO, activeProfileId)
+            if (hasVideoPermission()) {
+                loadWallpaperFromPreferences()
+                scheduleWallpaperRotation()
+            } else {
+                showWallpaperFallback()
+                requestVideoPermissionIfNeeded()
+            }
+        }
+        refreshControlCenter()
     }
 
     private fun refreshWallpaper() {
         val selected = WallpaperManagerHelper.savedVideoUri(this, activeProfileId)
             ?: discoverVideoPlaylist().firstOrNull()?.second
         if (selected == null) {
-            showToast("No readable MP4 wallpaper found in Download")
             showWallpaperFallback()
             return
         }
@@ -1088,20 +1016,19 @@ class MainActivity : AppCompatActivity() {
                 if (uri != null) applyStaticWallpaper(uri) else showAnimatedBackground()
             }
             WallpaperManagerHelper.MODE_VIDEO -> {
+                if (!hasVideoPermission()) {
+                    showWallpaperFallback()
+                    return
+                }
+                val playlist = discoverVideoPlaylist()
                 val savedUri = WallpaperManagerHelper.savedVideoUri(this, activeProfileId)
-                if (savedUri != null) {
-                    loadVideo(savedUri)
-                } else if (hasVideoPermission()) {
-                    val first = discoverVideoPlaylist().firstOrNull()?.second
-                    if (first != null) {
-                        WallpaperManagerHelper.saveLiveWallpaper(this, first, activeProfileId)
-                        loadVideo(first)
-                    } else {
-                        showWallpaperFallback()
-                    }
+                val selected = playlist.firstOrNull { it.second == savedUri }?.second
+                    ?: playlist.firstOrNull()?.second
+                if (selected != null) {
+                    WallpaperManagerHelper.saveLiveWallpaper(this, selected, activeProfileId)
+                    loadVideo(selected)
                 } else {
                     showWallpaperFallback()
-                    requestVideoPermissionIfNeeded()
                 }
             }
             else -> showAnimatedBackground()
@@ -1115,19 +1042,24 @@ class MainActivity : AppCompatActivity() {
         bgVideo.alpha = 0f
         bgVideo.visibility = View.VISIBLE
         bgVideo.setOnPreparedListener { player: MediaPlayer ->
-            player.isLooping = true
-            player.setVolume(0f, 0f)
-            player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
-            if (activityResumed) {
-                bgVideo.start()
-                bgVideo.animate().alpha(1f).setDuration(550).start()
+            try {
+                player.isLooping = true
+                player.setVolume(0f, 0f)
+                player.setVideoScalingMode(MediaPlayer.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING)
+                if (activityResumed) {
+                    bgVideo.start()
+                    bgVideo.animate().alpha(1f).setDuration(550).start()
+                }
+                if (successMessage != null) showToast(successMessage)
+            } catch (_: IllegalStateException) {
+                showWallpaperFallback()
+            } catch (_: SecurityException) {
+                showWallpaperFallback()
             }
-            if (successMessage != null) showToast(successMessage)
         }
         bgVideo.setOnErrorListener { _, _, _ ->
             stopVideo()
             showWallpaperFallback()
-            showToast("Unable to play this MP4; using wallpaper fallback")
             true
         }
         try {
@@ -1135,60 +1067,77 @@ class MainActivity : AppCompatActivity() {
         } catch (_: SecurityException) {
             stopVideo()
             showWallpaperFallback()
-            showToast("Wallpaper access expired; choose the video again")
         } catch (_: IllegalArgumentException) {
             stopVideo()
             showWallpaperFallback()
-            showToast("Wallpaper file is unavailable")
+        } catch (_: IllegalStateException) {
+            stopVideo()
+            showWallpaperFallback()
         }
     }
 
     private fun discoverVideoPlaylist(): List<Pair<String, Uri>> {
+        if (!hasVideoPermission()) return emptyList()
         val videos = linkedMapOf<String, Pair<String, Uri>>()
         val fileDirectory = File("/sdcard/Download")
         try {
             fileDirectory.listFiles()
-                ?.filter { it.isFile && it.canRead() && it.extension.equals("mp4", true) }
+                ?.filter {
+                    it.isFile && it.canRead() &&
+                        it.name.matches(Regex("aurora_bg_.*\\.mp4", RegexOption.IGNORE_CASE))
+                }
                 ?.sortedBy { it.name.lowercase() }
                 ?.forEach { file -> videos[file.name] = file.name to Uri.fromFile(file) }
         } catch (_: SecurityException) {
-            // MediaStore may still expose the permitted Download videos.
+            Unit
         }
 
-        if (hasVideoPermission()) {
-            val columns = arrayOf(
-                MediaStore.Video.Media._ID,
-                MediaStore.Video.Media.DISPLAY_NAME,
-                MediaStore.MediaColumns.RELATIVE_PATH
-            )
-            try {
-                contentResolver.query(
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    columns,
-                    null,
-                    null,
-                    "${MediaStore.Video.Media.DISPLAY_NAME} COLLATE NOCASE ASC"
-                )?.use { cursor ->
-                    val idIndex = cursor.getColumnIndex(MediaStore.Video.Media._ID)
-                    val nameIndex = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
-                    val pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
-                    while (cursor.moveToNext()) {
-                        val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
-                        val path = if (pathIndex >= 0) cursor.getString(pathIndex).orEmpty() else ""
-                        if (name.isNullOrBlank() || !name.endsWith(".mp4", true)) continue
-                        if (path.isNotEmpty() && !path.startsWith("Download/", true)) continue
-                        if (idIndex < 0) continue
-                        val id = cursor.getLong(idIndex)
-                        val uri = Uri.withAppendedPath(
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                            id.toString()
-                        )
-                        videos[name] = name to uri
+        val pathColumn = if (Build.VERSION.SDK_INT >= 29) {
+            MediaStore.MediaColumns.RELATIVE_PATH
+        } else {
+            MediaStore.Video.Media.DATA
+        }
+        val columns = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            pathColumn
+        )
+        try {
+            contentResolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                columns,
+                null,
+                null,
+                "${MediaStore.Video.Media.DISPLAY_NAME} COLLATE NOCASE ASC"
+            )?.use { cursor ->
+                val idIndex = cursor.getColumnIndex(MediaStore.Video.Media._ID)
+                val nameIndex = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                val pathIndex = cursor.getColumnIndex(pathColumn)
+                while (cursor.moveToNext()) {
+                    val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                    val path = if (pathIndex >= 0) cursor.getString(pathIndex).orEmpty() else ""
+                    if (name.isNullOrBlank() ||
+                        !name.matches(Regex("aurora_bg_.*\\.mp4", RegexOption.IGNORE_CASE))
+                    ) continue
+                    val isDownload = if (Build.VERSION.SDK_INT >= 29) {
+                        path.startsWith("Download/", true)
+                    } else {
+                        File(path).parentFile?.name.equals("Download", true)
                     }
+                    if (!isDownload) continue
+                    if (idIndex < 0) continue
+                    val id = cursor.getLong(idIndex)
+                    val uri = Uri.withAppendedPath(
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                        id.toString()
+                    )
+                    videos[name] = name to uri
                 }
-            } catch (_: SecurityException) {
-                showToast("Some Download videos are not available to this launcher")
             }
+        } catch (_: SecurityException) {
+            Unit
+        } catch (_: IllegalArgumentException) {
+            Unit
         }
         return videos.values.sortedBy { it.first.lowercase() }
     }
@@ -1209,15 +1158,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWallpaperFallback() {
-        val staticUri = WallpaperManagerHelper.staticWallpaperUri(this, activeProfileId)
-        if (staticUri != null) {
-            applyStaticWallpaper(staticUri)
-        } else {
-            showAnimatedBackground()
-        }
+        showAnimatedBackground()
     }
 
     private fun showAnimatedBackground() {
+        stopVideo()
         bgVideo.visibility = View.GONE
         bgImage.visibility = View.GONE
         bgAurora.visibility = View.VISIBLE
@@ -1227,9 +1172,23 @@ class MainActivity : AppCompatActivity() {
         bgVideo.setOnPreparedListener(null)
         bgVideo.setOnErrorListener(null)
         bgVideo.animate().cancel()
-        bgVideo.stopPlayback()
+        try {
+            bgVideo.stopPlayback()
+        } catch (_: IllegalStateException) {
+            Unit
+        }
         bgVideo.visibility = View.GONE
         bgVideo.alpha = 1f
+    }
+
+    private fun launchImagePicker() {
+        try {
+            pickImageLauncher.launch(arrayOf("image/*"))
+        } catch (_: ActivityNotFoundException) {
+            showToast("Image picker is unavailable")
+        } catch (_: SecurityException) {
+            showToast("Image picker access is restricted")
+        }
     }
 
     private fun hasVideoPermission(): Boolean {
@@ -1243,9 +1202,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestVideoPermissionIfNeeded() {
-        if (hasVideoPermission() || permissionRequestStarted || permissionPromptedThisSession) return
+        if (hasVideoPermission() || permissionRequestStarted) return
         permissionRequestStarted = true
-        permissionPromptedThisSession = true
         val permissions = when {
             Build.VERSION.SDK_INT >= 34 -> arrayOf(
                 Manifest.permission.READ_MEDIA_VIDEO,
@@ -1254,18 +1212,17 @@ class MainActivity : AppCompatActivity() {
             Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_VIDEO)
             else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
-        storagePermissionLauncher.launch(permissions)
+        videoPermissionLauncher.launch(permissions)
     }
 
     private fun scheduleWallpaperRotation() {
         cancelWallpaperRotation()
-        if (!activityResumed || !autoRotateEnabled() ||
+        if (!activityResumed || !hasVideoPermission() ||
             WallpaperManagerHelper.mode(this, activeProfileId) != WallpaperManagerHelper.MODE_VIDEO
         ) return
         rotationRunnable = Runnable {
             val playlist = discoverVideoPlaylist()
             if (playlist.isEmpty()) {
-                showToast("No readable MP4 wallpapers to rotate")
                 scheduleWallpaperRotation()
                 return@Runnable
             }
@@ -1292,7 +1249,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun autoRotateEnabled(): Boolean =
-        profilePreferences().getBoolean(profileRotateKey(activeProfileId), false)
+        profilePreferences().getBoolean(profileRotateKey(activeProfileId), true)
 
     private fun showAppsManager() {
         requirePinIfLocked { showAppsManagerUnlocked() }
@@ -1330,26 +1287,17 @@ class MainActivity : AppCompatActivity() {
         val isHidden = packageName in hidden
         val isPinned = packageName in pinned
         val actions = arrayOf(
-            if (isHidden) "Show on Home" else "Hide from Home",
             if (isPinned) "Unpin from Dock" else "Pin to Dock",
+            if (isHidden) "Unhide" else "Hide",
             "Rename App",
-            "Move Left / Up",
-            "Move Right / Down",
-            "Launch App",
-            "Open App Info",
-            "Uninstall"
+            "Move Left",
+            "Move Right"
         )
         AlertDialog.Builder(this)
             .setTitle(appLabel(app))
             .setItems(actions) { _, which ->
                 when (which) {
                     0 -> {
-                        if (isHidden) hidden.remove(packageName) else hidden.add(packageName)
-                        preferences.edit().putStringSet(KEY_HIDDEN_APPS, hidden).apply()
-                        refreshAppRows()
-                        showToast(if (isHidden) "App added to Home" else "App hidden from Home")
-                    }
-                    1 -> {
                         if (isPinned) pinned.remove(packageName) else pinned.add(packageName)
                         profilePreferences().edit()
                             .putStringSet(profilePinnedKey(activeProfileId), pinned)
@@ -1357,16 +1305,23 @@ class MainActivity : AppCompatActivity() {
                         refreshAppRows()
                         showToast(if (isPinned) "App unpinned" else "App pinned to Dock")
                     }
+                    1 -> {
+                        if (isHidden) hidden.remove(packageName) else hidden.add(packageName)
+                        preferences.edit().putStringSet(KEY_HIDDEN_APPS, hidden).apply()
+                        refreshAppRows()
+                        showToast(if (isHidden) "App added to Home" else "App hidden from Home")
+                    }
                     2 -> renameApp(app)
                     3 -> moveApp(app, -1)
                     4 -> moveApp(app, 1)
-                    5 -> launchApp(app)
-                    6 -> openAppInfo(packageName)
-                    7 -> uninstallApp(packageName)
                 }
             }
             .setNegativeButton("Back", null)
             .show()
+    }
+
+    private fun showQuickAppMenu(app: ResolveInfo) {
+        showAppActions(app)
     }
 
     private fun renameApp(app: ResolveInfo) {
@@ -1436,33 +1391,47 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun cycleSleepTimer() {
-        val options = intArrayOf(0, 15, 30, 60, 90)
-        val current = appPreferences().getInt(KEY_SLEEP_MINUTES, 0)
-        val next = options[(options.indexOf(current).coerceAtLeast(0) + 1) % options.size]
-        val editor = appPreferences().edit().putInt(KEY_SLEEP_MINUTES, next)
-        if (next == 0) {
+    private fun showSleepTimerOptions() {
+        val options = intArrayOf(15, 30, 60, 0)
+        AlertDialog.Builder(this)
+            .setTitle("Sleep Timer")
+            .setItems(arrayOf("15 minutes", "30 minutes", "60 minutes", "Off")) { _, index ->
+                setSleepTimer(options[index])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun setSleepTimer(minutes: Int) {
+        val editor = appPreferences().edit().putInt(KEY_SLEEP_MINUTES, minutes)
+        if (minutes == 0) {
             editor.remove(KEY_SLEEP_DEADLINE)
         } else {
-            editor.putLong(KEY_SLEEP_DEADLINE, System.currentTimeMillis() + next * 60_000L)
+            editor.putLong(KEY_SLEEP_DEADLINE, System.currentTimeMillis() + minutes * 60_000L)
         }
         editor.apply()
         scheduleSleepTimer()
         updateSleepTimerDisplay()
-        showToast(if (next == 0) "Sleep timer off" else "Sleep in $next minutes")
+        showToast(if (minutes == 0) "Sleep timer off" else "Sleep in $minutes minutes")
     }
 
     private fun resetIdleTimers() {
+        lastInteractionAtMillis = System.currentTimeMillis()
         cancelIdleTimers()
         if (!activityResumed || ambientMode) return
         ambientRunnable = Runnable {
-            if (!controlPanelOpen) {
-                uiOverlay.animate().alpha(0f).setDuration(1_000L).withEndAction {
-                    if (uiOverlay.alpha == 0f) uiOverlay.visibility = View.INVISIBLE
-                }.start()
+            ambientMode = true
+            if (controlPanelOpen) closeControlPanel(restoreDockFocus = false)
+            controlScrim.visibility = View.GONE
+            controlPanel.visibility = View.GONE
+            uiOverlay.animate().alpha(0f).setDuration(1_000L).withEndAction {
+                if (uiOverlay.alpha == 0f) uiOverlay.visibility = View.INVISIBLE
             }
+                .start()
         }
-        handler.postDelayed(ambientRunnable!!, IDLE_AMBIENT_MS)
+        val idleRemaining = (IDLE_AMBIENT_MS -
+            (System.currentTimeMillis() - lastInteractionAtMillis)).coerceAtLeast(0L)
+        handler.postDelayed(ambientRunnable!!, idleRemaining)
         scheduleSleepTimer()
     }
 
@@ -1559,52 +1528,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun wifiStatus(): String = try {
-        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val activeNetwork = applicationContext
-            .getSystemService(ConnectivityManager::class.java)
-            ?.activeNetworkInfo
-        val connected = activeNetwork?.isConnected == true &&
-            activeNetwork.type == ConnectivityManager.TYPE_WIFI
-        if (!wifi.isWifiEnabled || !connected) {
-            "Disconnected"
-        } else {
-            val ssid = wifi.connectionInfo?.ssid
-                ?.removeSurrounding("\"")
-                ?.takeIf {
-                    it.isNotBlank() && it != WifiManager.UNKNOWN_SSID && it != "<unknown ssid>"
-                }
-            ssid ?: "Connected"
-        }
-    } catch (_: SecurityException) {
-        if (isNetworkConnected()) "Connected" else "Disconnected"
-    }
-
-    private fun isNetworkConnected(): Boolean = try {
-        getSystemService(ConnectivityManager::class.java)?.activeNetworkInfo?.isConnected == true
-    } catch (_: SecurityException) {
-        false
-    }
-
-    private fun updateTopBarWifiStatus() {
-        findViewById<TextView>(R.id.btnWifi).contentDescription = "Wi-Fi: ${wifiStatus()}"
-        refreshControlCenter()
-    }
-
-    private fun openInputDisplaySettings() {
-        val opened = openSystemSetting("android.settings.TV_INPUT_SETTINGS") ||
-            openSystemSetting(Settings.ACTION_DISPLAY_SETTINGS) ||
-            openSystemSetting(Settings.ACTION_CAST_SETTINGS)
-        if (!opened) showToast("Input and display settings are unavailable")
-    }
-
-    private fun returnToHome() {
-        val intent = Intent(Intent.ACTION_MAIN)
-            .addCategory(Intent.CATEGORY_HOME)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (!startIntentSafely(intent)) openHomeAppSettings()
-    }
-
     private fun isDndEnabled(): Boolean = try {
         val manager = getSystemService(NotificationManager::class.java)
         manager.isNotificationPolicyAccessGranted &&
@@ -1633,36 +1556,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: SecurityException) {
             if (!openSystemSetting(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) {
                 showToast("Do Not Disturb access is restricted")
-            }
-        }
-    }
-
-    private fun showPowerActions() {
-        val powerIntent = Intent("android.intent.action.ACTION_REQUEST_SHUTDOWN")
-            .putExtra("android.intent.extra.KEY_CONFIRM", true)
-        if (startIntentSafely(powerIntent)) return
-        AlertDialog.Builder(this)
-            .setTitle("Power Off")
-            .setItems(arrayOf("Sleep / Screensaver", "System Power Settings")) { _, which ->
-                if (which == 0) {
-                    enterSleepMode()
-                } else if (!openSystemSetting(Settings.ACTION_BATTERY_SAVER_SETTINGS) &&
-                    !openSystemSetting(Settings.ACTION_SETTINGS)
-                ) {
-                    showToast("System settings are unavailable")
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun openSearch() {
-        if (!startIntentSafely(Intent(Intent.ACTION_SEARCH))) {
-            if (!startIntentSafely(
-                    Intent(Intent.ACTION_VIEW, Uri.parse("market://search?q="))
-                )
-            ) {
-                showToast("Search is unavailable")
             }
         }
     }
@@ -1728,8 +1621,6 @@ class MainActivity : AppCompatActivity() {
         val leftColumn = columns.getChildAt(0) as? ViewGroup ?: return
         leftColumn.getChildAt(0)?.requestFocus()
     }
-
-    private fun sleepLabel(minutes: Int) = if (minutes == 0) "Off" else "${minutes}m"
 
     private fun greetingPeriod(hour: Int): String = when (hour) {
         in 5..11 -> "Good Morning"

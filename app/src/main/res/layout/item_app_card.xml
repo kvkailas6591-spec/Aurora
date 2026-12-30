@@ -7,7 +7,7 @@
     android:clickable="true"
     android:clipChildren="false"
     android:clipToPadding="false"
-    android:clipToOutline="true"
+    android:clipToOutline="false"
     android:focusable="true">
 
     <ImageView

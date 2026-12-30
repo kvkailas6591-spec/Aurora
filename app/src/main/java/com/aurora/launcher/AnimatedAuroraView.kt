@@ -53,7 +53,12 @@ class AnimatedAuroraView @JvmOverloads constructor(
             height,
             width - shift,
             0f,
-            intArrayOf(0xFF07152A.toInt(), 0xFF173B52.toInt(), 0xFF42336C.toInt(), 0xFF07152A.toInt()),
+            intArrayOf(
+                0xFF050811.toInt(),
+                0xFF0A1A2C.toInt(),
+                0xFF102944.toInt(),
+                0xFF050811.toInt()
+            ),
             null,
             Shader.TileMode.CLAMP
         )

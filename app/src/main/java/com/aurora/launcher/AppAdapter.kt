@@ -15,6 +15,7 @@ class AppAdapter(
     private val onAppFocused: (String) -> Unit,
     private val onAppClicked: (ResolveInfo, View) -> Unit,
     private val onAddAppClicked: () -> Unit,
+    private val onAppLongPressed: (ResolveInfo) -> Unit,
     private val includeAddTile: Boolean = false
 ) : RecyclerView.Adapter<AppAdapter.AppVH>() {
 
@@ -33,11 +34,13 @@ class AppAdapter(
     override fun onBindViewHolder(holder: AppVH, position: Int) {
         holder.itemView.background = cardBackground(holder.itemView)
         if (includeAddTile && position == apps.size) {
+            holder.itemView.tag = null
+            holder.itemView.setOnLongClickListener(null)
             holder.imgBanner.visibility = View.GONE
             holder.appName.visibility = View.GONE
             holder.addApp.visibility = View.VISIBLE
             holder.itemView.setOnFocusChangeListener { view, focused ->
-                view.applyTvOSFocus(focused, 1.07f)
+                view.applyTvOSFocus(focused, 1.12f)
                 if (focused) view.playSoundEffect(SoundEffectConstants.CLICK)
             }
             holder.itemView.setOnClickListener { onAddAppClicked() }
@@ -47,6 +50,7 @@ class AppAdapter(
         val context = holder.itemView.context
         val pm = context.packageManager
         val info = apps[position]
+        holder.itemView.tag = info
         val preferences = context.getSharedPreferences("aurora_app_preferences", 0)
         val label = preferences.getString("name_${info.activityInfo.packageName}", null)
             ?: info.loadLabel(pm).toString()
@@ -58,13 +62,17 @@ class AppAdapter(
         holder.appName.text = label
 
         holder.itemView.setOnFocusChangeListener { view, hasFocus ->
-            view.applyTvOSFocus(hasFocus, 1.07f)
+            view.applyTvOSFocus(hasFocus, 1.12f)
             if (hasFocus) {
                 view.playSoundEffect(SoundEffectConstants.CLICK)
                 onAppFocused(label)
             }
         }
         holder.itemView.setOnClickListener { onAppClicked(info, holder.itemView) }
+        holder.itemView.setOnLongClickListener {
+            onAppLongPressed(info)
+            true
+        }
     }
 
     private fun cardBackground(view: View) = GradientDrawable(
