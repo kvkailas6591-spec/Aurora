@@ -1,7 +1,6 @@
 package com.aurora.launcher
 
 import android.content.pm.ResolveInfo
-import android.graphics.drawable.GradientDrawable
 import android.view.LayoutInflater
 import android.view.SoundEffectConstants
 import android.view.View
@@ -21,6 +20,7 @@ class AppAdapter(
 
     class AppVH(itemView: View) : RecyclerView.ViewHolder(itemView) {
         val imgBanner: ImageView = itemView.findViewById(R.id.imgBanner)
+        val appGlow: AdaptiveGlowView = itemView.findViewById(R.id.appGlow)
         val appName: TextView = itemView.findViewById(R.id.tvAppName)
         val addApp: TextView = itemView.findViewById(R.id.tvAddApp)
     }
@@ -32,11 +32,12 @@ class AppAdapter(
     }
 
     override fun onBindViewHolder(holder: AppVH, position: Int) {
-        holder.itemView.background = cardBackground(holder.itemView)
+        holder.itemView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         if (includeAddTile && position == apps.size) {
             holder.itemView.tag = null
             holder.itemView.setOnLongClickListener(null)
             holder.imgBanner.visibility = View.GONE
+            holder.appGlow.visibility = View.GONE
             holder.appName.visibility = View.GONE
             holder.addApp.visibility = View.VISIBLE
             holder.itemView.setOnFocusChangeListener { view, focused ->
@@ -57,13 +58,20 @@ class AppAdapter(
 
         holder.addApp.visibility = View.GONE
         holder.imgBanner.visibility = View.VISIBLE
+        holder.appGlow.visibility = View.VISIBLE
+        holder.appGlow.alpha = 0f
         holder.appName.visibility = View.VISIBLE
         holder.imgBanner.setImageDrawable(info.loadIcon(pm))
         holder.appName.text = label
+        holder.appGlow.setAccentColor(AdaptiveColorExtractor.currentColor(context))
 
         holder.itemView.setOnFocusChangeListener { view, hasFocus ->
             view.applyTvOSFocus(hasFocus, 1.12f)
+            holder.appGlow.animate().cancel()
+            holder.appGlow.animate().alpha(if (hasFocus) 1f else 0f)
+                .setDuration(180L).start()
             if (hasFocus) {
+                holder.appGlow.setAccentColor(AdaptiveColorExtractor.currentColor(context))
                 view.playSoundEffect(SoundEffectConstants.CLICK)
                 onAppFocused(label)
             }
@@ -73,17 +81,6 @@ class AppAdapter(
             onAppLongPressed(info)
             true
         }
-    }
-
-    private fun cardBackground(view: View) = GradientDrawable(
-        GradientDrawable.Orientation.TL_BR,
-        intArrayOf(0x38FFFFFF, 0x18141418, 0x80141418.toInt())
-    ).apply {
-        cornerRadius = 20f * view.resources.displayMetrics.density
-        setStroke(
-            view.resources.displayMetrics.density.toInt().coerceAtLeast(1),
-            0x55FFFFFF.toInt()
-        )
     }
 
     override fun getItemCount(): Int = apps.size + if (includeAddTile) 1 else 0
