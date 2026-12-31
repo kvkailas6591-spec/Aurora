@@ -133,6 +133,11 @@ class LiveWallpaperShaderEngine(
             }
             return
         }
+        try {
+            mediaPlayer?.pause()
+        } catch (_: IllegalStateException) {
+            Unit
+        }
         val player = mediaPlayer
         if (player == null) {
             prepareVideo(uri, null)
@@ -180,6 +185,7 @@ class LiveWallpaperShaderEngine(
 
     private fun playFallback(uri: Uri) {
         fallbackView.animate().cancel()
+        fallbackView.stopPlayback()
         fallbackView.alpha = 0f
         fallbackView.setOnPreparedListener { player ->
             player.isLooping = true

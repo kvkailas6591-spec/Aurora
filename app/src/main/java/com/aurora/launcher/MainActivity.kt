@@ -93,22 +93,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val pickImageLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                persistUriPermission(uri)
-                WallpaperManagerHelper.saveStaticWallpaper(this, uri, profiles.activeId)
-                applyStaticWallpaper(uri)
-            }
-        }
-
     private val videoPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
             permissionRequestStarted = false
-            if (results.values.any { it } || hasVideoPermission()) {
+            if (hasVideoPermission()) {
                 loadWallpaperFromPreferences()
             } else {
                 showWallpaperFallback()
+                showToast("Allow video access to load wallpapers from Download/")
             }
         }
 
@@ -145,7 +137,10 @@ class MainActivity : AppCompatActivity() {
                     rvDock.adapter?.notifyDataSetChanged()
                 }
             },
-            { showWallpaperFallback() }
+            {
+                showWallpaperFallback()
+                showToast("Unable to play the selected wallpaper")
+            }
         )
         shaderEngine.setAdjustments(PictureSettingsStore.load(this))
         myPageDrawer = MyPageGlassDrawer(findViewById(R.id.rootLayout), ::handleMyPageAction)
@@ -390,6 +385,29 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun showWallpaperSettings() {
+        val options = arrayOf(
+            "Wallpaper 1",
+            "Wallpaper 2",
+            "Wallpaper 3",
+            "Next Wallpaper",
+            "Browse Categories",
+            "More Wallpapers"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Wallpaper")
+            .setItems(options) { _, selected ->
+                when (selected) {
+                    0, 1, 2 -> selectLocalWallpaper(selected + 1)
+                    3 -> selectNextLocalWallpaper()
+                    4 -> showWallpaperCategories()
+                    5 -> showWallpaperSwitcher()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
     private fun showQuickAppMenu(info: ResolveInfo) {
         val packageName = info.activityInfo.packageName
         val hidden = appPreferences().getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
@@ -516,8 +534,32 @@ class MainActivity : AppCompatActivity() {
         addPictureSlider("Sharpness", settings.sharpness, 0, 100)
         addPictureSlider("Blur", settings.blur, 0, 40)
 
+        controlPanelContent.addView(TextView(this).apply {
+            text = "WALLPAPER"
+            textSize = 12f
+            letterSpacing = 0.08f
+            setTextColor(0xD9FFFFFF.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), dp(8), dp(6), dp(2))
+        })
+        val localWallpaperRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val selectedLocal = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
+        (1..3).forEach { index ->
+            localWallpaperRow.addView(
+                panelButton(
+                    "Wallpaper $index",
+                    active = selectedLocal == index,
+                    minHeight = 50
+                ) { selectLocalWallpaper(index) },
+                LinearLayout.LayoutParams(0, dp(50), 1f).apply {
+                    setMargins(dp(3), dp(2), dp(3), dp(4))
+                }
+            )
+        }
+        controlPanelContent.addView(localWallpaperRow)
+        addPanelButton("Next Wallpaper") { selectNextLocalWallpaper() }
         val category = selectedWallpaperCategory()
-        addPanelButton("Wallpaper Category\n$category") { showWallpaperCategories() }
+        addPanelButton("Wallpaper Category\n$category") { showWallpaperSettings() }
         addPanelButton("Wallpaper Source\n${wallpaperModeLabel()}") { toggleWallpaperMode() }
         addPanelButton("Ambient Timer\n${ambientTimeoutLabel()}") { showAmbientTimeoutOptions() }
         addPanelButton("Auto Time Mode\n${if (AutoTimeMode.isEnabled(this)) "ON" else "OFF"}") {
@@ -568,6 +610,9 @@ class MainActivity : AppCompatActivity() {
         val seek = SeekBar(this).apply {
             this.max = maximum - minimum
             progress = ((value * 100f) - minimum).toInt().coerceIn(0, max)
+            isFocusable = true
+            isClickable = true
+            isDefaultFocusHighlightEnabled = false
             progressTintList = android.content.res.ColorStateList.valueOf(AdaptiveColorExtractor.currentColor(this@MainActivity))
             thumbTintList = progressTintList
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -613,6 +658,7 @@ class MainActivity : AppCompatActivity() {
         background = glassBackground(active)
         isFocusable = true
         isClickable = true
+        isDefaultFocusHighlightEnabled = false
         this.minHeight = dp(minHeight)
         setOnFocusChangeListener { view, focused ->
             view.applyTvOSFocus(focused, 1.05f)
@@ -620,6 +666,16 @@ class MainActivity : AppCompatActivity() {
             if (focused) view.playSoundEffect(SoundEffectConstants.CLICK)
         }
         setOnClickListener { action() }
+        setOnKeyListener { view, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                keyCode in setOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER)
+            ) {
+                view.performClick()
+                true
+            } else {
+                false
+            }
+        }
     }
 
     private fun glassBackground(active: Boolean, focused: Boolean = false) =
@@ -689,7 +745,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Aurora Launcher")
             .setItems(options) { _, selected ->
                 when (selected) {
-                    0 -> showWallpaperSwitcher()
+                    0 -> showWallpaperSettings()
                     1 -> showAppsManager()
                     2 -> showPicturePresets()
                     else -> openHomeAppSettings()
@@ -722,20 +778,51 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWallpaperSwitcher() {
-        val videos = discoverVideoPlaylist()
-        if (videos.isEmpty()) {
-            showToast("No readable wallpapers found in Pictures/wallpapers")
+        val local = try {
+            if (hasVideoPermission()) WallpaperLibrary.scanLocalDownloads(this) else emptyMap()
+        } catch (_: SecurityException) {
+            showToast("Video access is required to read wallpapers from Download/")
+            requestVideoPermissionIfNeeded()
+            return
+        } catch (_: IllegalArgumentException) {
+            showToast("Unable to scan Download/ for wallpapers")
+            return
+        }
+        val localVideos = WallpaperLibrary.localDownloadNames.mapNotNull { name ->
+            local[name]?.let { name to it }
+        }
+        val libraryVideos = discoverVideoPlaylist()
+        if (localVideos.isEmpty() && libraryVideos.isEmpty()) {
+            showToast("No readable wallpapers found in Download/ or Pictures/wallpapers")
             requestVideoPermissionIfNeeded()
             return
         }
+        val labels = localVideos.map { (name, _) ->
+            when (name) {
+                "aurora_bg_1.mp4" -> "Wallpaper 1"
+                "aurora_bg_2.mp4" -> "Wallpaper 2"
+                "aurora_bg_3.mp4" -> "Wallpaper 3"
+                else -> "aurora_bg.mp4"
+            }
+        } + libraryVideos.map { it.title }
         AlertDialog.Builder(this)
             .setTitle("Choose Wallpaper")
-            .setItems(videos.map { it.title }.toTypedArray()) { _, selected ->
-                selectVideoWallpaper(videos[selected].uri, videos[selected].title)
+            .setItems(labels.toTypedArray()) { _, selected ->
+                if (selected < localVideos.size) {
+                    val (name, video) = localVideos[selected]
+                    val index = name.removePrefix("aurora_bg_").removeSuffix(".mp4").toIntOrNull()
+                    if (index != null) {
+                        selectLocalWallpaper(index)
+                    } else {
+                        selectVideoWallpaper(video.uri, name)
+                    }
+                } else {
+                    val video = libraryVideos[selected - localVideos.size]
+                    selectVideoWallpaper(video.uri, video.title)
+                }
             }
             .setNeutralButton("Categories") { _, _ -> showWallpaperCategories() }
             .setNegativeButton("Animated Aurora") { _, _ -> selectAnimatedWallpaper() }
-            .setPositiveButton("Static Image") { _, _ -> launchImagePicker() }
             .show()
     }
 
@@ -775,6 +862,64 @@ class MainActivity : AppCompatActivity() {
         loadVideo(uri, title?.let { "Wallpaper: $it" })
     }
 
+    private fun selectLocalWallpaper(index: Int) {
+        if (index !in 1..3) return
+        if (!hasVideoPermission()) {
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val name = "aurora_bg_$index.mp4"
+        val local = try {
+            WallpaperLibrary.scanLocalDownloads(this)
+        } catch (_: SecurityException) {
+            showToast("Video access is required to read Download/$name")
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val selected = local[name]
+        val wallpaper = selected ?: local["aurora_bg.mp4"]
+        if (wallpaper == null) {
+            showToast("$name missing in Download/")
+            return
+        }
+        WallpaperManagerHelper.saveLocalWallpaper(this, wallpaper.uri, index, profiles.activeId)
+        if (selected == null) {
+            loadVideo(wallpaper.uri)
+            showToast("$name missing in Download/; using aurora_bg.mp4")
+        } else {
+            loadVideo(wallpaper.uri, "Wallpaper $index selected")
+        }
+        refreshControlCenter()
+    }
+
+    private fun selectNextLocalWallpaper() {
+        if (!hasVideoPermission()) {
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val local = try {
+            WallpaperLibrary.scanLocalDownloads(this)
+        } catch (_: SecurityException) {
+            showToast("Video access is required to read wallpapers from Download/")
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val available = (1..3).filter { "aurora_bg_$it.mp4" in local }
+        if (available.isEmpty()) {
+            if ("aurora_bg.mp4" in local) {
+                WallpaperManagerHelper.saveLiveWallpaper(this, local.getValue("aurora_bg.mp4").uri, profiles.activeId)
+                loadVideo(local.getValue("aurora_bg.mp4").uri, "aurora_bg.mp4 selected")
+                refreshControlCenter()
+            } else {
+                showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, aurora_bg_3.mp4, or aurora_bg.mp4 in Download/")
+            }
+            return
+        }
+        val current = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
+        val next = available.firstOrNull { it > (current ?: 0) } ?: available.first()
+        selectLocalWallpaper(next)
+    }
+
     private fun selectAnimatedWallpaper() {
         WallpaperManagerHelper.setMode(this, WallpaperManagerHelper.MODE_ANIMATED, profiles.activeId)
         showAnimatedBackground()
@@ -811,6 +956,55 @@ class MainActivity : AppCompatActivity() {
                     showWallpaperFallback()
                     requestVideoPermissionIfNeeded()
                     return
+                }
+                val localIndex = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
+                val local = try {
+                    WallpaperLibrary.scanLocalDownloads(this)
+                } catch (_: SecurityException) {
+                    showWallpaperFallback()
+                    showToast("Video access is required to read wallpapers from Download/")
+                    requestVideoPermissionIfNeeded()
+                    return
+                }
+                if (localIndex != null) {
+                    val selectedLocal = local["aurora_bg_$localIndex.mp4"]
+                    val selected = selectedLocal ?: local["aurora_bg.mp4"]
+                    if (selected != null) {
+                        if (selectedLocal == null) {
+                            showToast("aurora_bg_$localIndex.mp4 missing in Download/; using aurora_bg.mp4")
+                        }
+                        WallpaperManagerHelper.saveLocalWallpaper(
+                            this,
+                            selected.uri,
+                            localIndex,
+                            profiles.activeId
+                        )
+                        loadVideo(selected.uri)
+                        return
+                    }
+                    showToast("aurora_bg_$localIndex.mp4 missing in Download/")
+                } else {
+                    val savedUri = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
+                    if (savedUri == null) {
+                        val firstLocal = (1..3).firstNotNullOfOrNull { index ->
+                            local["aurora_bg_$index.mp4"]?.let { index to it }
+                        }
+                        if (firstLocal != null) {
+                            WallpaperManagerHelper.saveLocalWallpaper(
+                                this,
+                                firstLocal.second.uri,
+                                firstLocal.first,
+                                profiles.activeId
+                            )
+                            loadVideo(firstLocal.second.uri)
+                            return
+                        }
+                        local["aurora_bg.mp4"]?.let { video ->
+                            WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
+                            loadVideo(video.uri)
+                            return
+                        }
+                    }
                 }
                 val playlist = discoverVideoPlaylist()
                 val saved = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
@@ -860,10 +1054,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hasVideoPermission(): Boolean {
-        if (Build.VERSION.SDK_INT >= 34 &&
-            checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
-            PackageManager.PERMISSION_GRANTED
-        ) return true
         val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO
         else Manifest.permission.READ_EXTERNAL_STORAGE
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -881,16 +1071,6 @@ class MainActivity : AppCompatActivity() {
             else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         videoPermissionLauncher.launch(permissions)
-    }
-
-    private fun launchImagePicker() {
-        try {
-            pickImageLauncher.launch(arrayOf("image/*"))
-        } catch (_: ActivityNotFoundException) {
-            showToast("Image picker is unavailable")
-        } catch (_: SecurityException) {
-            showToast("Image picker access is restricted")
-        }
     }
 
     private fun showAmbientTimeoutOptions() {
@@ -1119,14 +1299,6 @@ class MainActivity : AppCompatActivity() {
             refreshControlCenter()
         } catch (_: SecurityException) {
             showToast("Do Not Disturb access is restricted")
-        }
-    }
-
-    private fun persistUriPermission(uri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: SecurityException) {
-            showToast("Wallpaper access could not be saved")
         }
     }
 

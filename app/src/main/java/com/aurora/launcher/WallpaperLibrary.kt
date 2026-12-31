@@ -11,6 +11,60 @@ data class WallpaperVideo(val title: String, val uri: Uri, val category: String)
 
 object WallpaperLibrary {
     val categories = listOf("All", "F1", "Anime", "Night City", "Nature")
+    val localDownloadNames = listOf(
+        "aurora_bg_1.mp4",
+        "aurora_bg_2.mp4",
+        "aurora_bg_3.mp4",
+        "aurora_bg.mp4"
+    )
+
+    fun scanLocalDownloads(context: Context): Map<String, WallpaperVideo> {
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val found = linkedMapOf<String, WallpaperVideo>()
+
+        if (Build.VERSION.SDK_INT < 29) {
+            localDownloadNames.forEach { name ->
+                val file = File(downloads, name)
+                if (file.isFile && file.canRead()) {
+                    found[name] = WallpaperVideo(
+                        name.substringBeforeLast('.'),
+                        Uri.fromFile(file),
+                        "All"
+                    )
+                }
+            }
+            return found
+        }
+
+        val pathColumn = MediaStore.MediaColumns.RELATIVE_PATH
+        val placeholders = localDownloadNames.joinToString(",") { "?" }
+        val selection = "${MediaStore.Video.Media.DISPLAY_NAME} IN ($placeholders) AND $pathColumn = ?"
+        val selectionArgs = localDownloadNames.toTypedArray() + "${downloads.name}/"
+        context.contentResolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                pathColumn
+            ),
+            selection,
+            selectionArgs,
+            null
+        )?.use { cursor ->
+            val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(nameIndex) ?: continue
+                if (name !in localDownloadNames) continue
+                val uri = Uri.withAppendedPath(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    cursor.getLong(idIndex).toString()
+                )
+                found[name] = WallpaperVideo(name.substringBeforeLast('.'), uri, "All")
+            }
+        }
+        return found
+    }
 
     fun scan(context: Context): List<WallpaperVideo> {
         val found = linkedMapOf<String, WallpaperVideo>()
