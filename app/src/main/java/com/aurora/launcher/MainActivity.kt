@@ -830,31 +830,50 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Wallpaper Categories")
             .setItems(WallpaperLibrary.categories.toTypedArray()) { _, selected ->
-                appPreferences().edit()
-                    .putString(KEY_WALLPAPER_CATEGORY, WallpaperLibrary.categories[selected])
-                    .apply()
+                val category = WallpaperLibrary.categories[selected]
+                appPreferences().edit().putString(KEY_WALLPAPER_CATEGORY, category).apply()
                 refreshControlCenter()
-                val videos = discoverVideoPlaylist()
-                videos.firstOrNull()?.let { selectVideoWallpaper(it.uri, it.title) }
+                applyWallpaperCategory(category)
             }
             .setNegativeButton("Cancel", null)
             .show()
     }
 
+    private fun applyWallpaperCategory(category: String) {
+        if (!hasVideoPermission()) {
+            showToast("Allow video access to load wallpapers from Download/")
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val videos = discoverVideoPlaylist(category)
+        if (videos.isEmpty()) {
+            showToast("No wallpapers assigned to $category; keeping the current wallpaper")
+            return
+        }
+        val selected = if (category == "All") {
+            val current = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
+            videos.firstOrNull { it.uri != current } ?: videos.first()
+        } else {
+            videos.first()
+        }
+        selectVideoWallpaper(selected.uri, selected.title)
+    }
+
     private fun selectedWallpaperCategory(): String =
         appPreferences().getString(KEY_WALLPAPER_CATEGORY, "All") ?: "All"
 
-    private fun discoverVideoPlaylist(): List<WallpaperVideo> {
+    private fun discoverVideoPlaylist(category: String = selectedWallpaperCategory()): List<WallpaperVideo> {
         if (!hasVideoPermission()) return emptyList()
         val videos = try {
-            WallpaperLibrary.scan(this)
+            val local = WallpaperLibrary.scanLocalDownloads(this).values
+            val library = WallpaperLibrary.scan(this)
+            (local + library).distinctBy { it.uri }
         } catch (_: SecurityException) {
             emptyList()
         } catch (_: IllegalArgumentException) {
             emptyList()
         }
-        val selected = selectedWallpaperCategory()
-        return if (selected == "All") videos else videos.filter { it.category == selected }
+        return if (category == "All") videos else videos.filter { it.category == category }
     }
 
     private fun selectVideoWallpaper(uri: Uri, title: String? = null) {
@@ -1012,8 +1031,14 @@ class MainActivity : AppCompatActivity() {
                 if (selected != null) {
                     WallpaperManagerHelper.saveLiveWallpaper(this, selected.uri, profiles.activeId)
                     loadVideo(selected.uri)
+                } else if (saved != null) {
+                    loadVideo(saved)
+                    showToast(
+                        "No wallpapers assigned to ${selectedWallpaperCategory()}; keeping the current wallpaper"
+                    )
                 } else {
                     showWallpaperFallback()
+                    showToast("No wallpapers found for ${selectedWallpaperCategory()}")
                 }
             }
             else -> showAnimatedBackground()

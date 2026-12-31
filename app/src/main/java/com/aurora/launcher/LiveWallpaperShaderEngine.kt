@@ -68,11 +68,11 @@ class LiveWallpaperShaderEngine(
     }
 
     fun stop() {
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
         fallbackView.stopPlayback()
         currentUri = null
         pendingUri = null
+        fadeAnimator?.cancel()
         fallbackView.visibility = View.GONE
         renderer.opacity = 0f
         glView.visibility = if (failed) View.GONE else View.VISIBLE
@@ -104,8 +104,7 @@ class LiveWallpaperShaderEngine(
 
     fun release() {
         released = true
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
         fallbackView.stopPlayback()
         outputSurface?.release()
         outputSurface = null
@@ -138,31 +137,37 @@ class LiveWallpaperShaderEngine(
         } catch (_: IllegalStateException) {
             Unit
         }
-        val player = mediaPlayer
-        if (player == null) {
-            prepareVideo(uri, null)
+        val currentPlayer = mediaPlayer
+        if (currentPlayer == null) {
+            prepareVideo(uri)
         } else {
-            fade(renderer.opacity, 0f, 220L) { prepareVideo(uri, player) }
+            fade(renderer.opacity, 0f, 220L) {
+                if (mediaPlayer !== currentPlayer) return@fade
+                releaseMediaPlayer()
+                prepareVideo(uri)
+            }
         }
     }
 
-    private fun prepareVideo(uri: Uri, reusable: android.media.MediaPlayer?) {
+    private fun prepareVideo(uri: Uri) {
         if (released || failed) return
-        val player = reusable ?: android.media.MediaPlayer().also { mediaPlayer = it }
+        pendingUri = uri
+        val player = android.media.MediaPlayer().also { mediaPlayer = it }
         try {
-            player.reset()
             player.setSurface(outputSurface)
             player.setVolume(0f, 0f)
             player.isLooping = true
             player.setOnPreparedListener { prepared ->
-                if (released || failed) return@setOnPreparedListener
+                if (released || failed || mediaPlayer !== prepared || pendingUri != uri) {
+                    return@setOnPreparedListener
+                }
                 prepared.start()
                 currentUri = uri
                 onVideoChanged(uri)
                 fade(renderer.opacity, 1f, 420L)
             }
             player.setOnErrorListener { _, _, _ ->
-                fallBackToVideoView()
+                if (mediaPlayer === player && pendingUri == uri) fallBackToVideoView()
                 true
             }
             player.setDataSource(context, uri)
@@ -176,11 +181,15 @@ class LiveWallpaperShaderEngine(
         if (failed || released) return
         failed = true
         ready = false
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
         glView.visibility = View.GONE
         fallbackView.visibility = View.VISIBLE
         pendingUri?.let(::playFallback)
+    }
+
+    private fun releaseMediaPlayer() {
+        mediaPlayer?.release()
+        mediaPlayer = null
     }
 
     private fun playFallback(uri: Uri) {
