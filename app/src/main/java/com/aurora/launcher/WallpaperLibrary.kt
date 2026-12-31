@@ -12,6 +12,25 @@ data class WallpaperVideo(val title: String, val uri: Uri, val category: String)
 object WallpaperLibrary {
     val categories = listOf("All", "F1", "Anime", "Night City", "Nature")
 
+    @Suppress("DEPRECATION")
+    fun downloadWallpaper(index: Int): WallpaperVideo? {
+        if (index !in 0..2) return null
+        val directory = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val expectedName = "aurora_bg_${index + 1}.mp4"
+        val expectedFile = File(directory, expectedName)
+        val file = when {
+            expectedFile.isFile && expectedFile.canRead() -> expectedFile
+            index == 0 -> File(directory, "aurora_bg.mp4")
+                .takeIf { it.isFile && it.canRead() }
+            else -> null
+        } ?: return null
+        return WallpaperVideo(
+            title = file.nameWithoutExtension,
+            uri = Uri.fromFile(file),
+            category = "All"
+        )
+    }
+
     fun scan(context: Context): List<WallpaperVideo> {
         val found = linkedMapOf<String, WallpaperVideo>()
         val root = File(
