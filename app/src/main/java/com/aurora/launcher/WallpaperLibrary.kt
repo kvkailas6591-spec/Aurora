@@ -11,6 +11,11 @@ data class WallpaperVideo(val title: String, val uri: Uri, val category: String)
 
 object WallpaperLibrary {
     val categories = listOf("All", "F1", "Anime", "Night City", "Nature")
+    private val categoryVideoNames = mapOf(
+        "F1" to "aurora_bg_1.mp4",
+        "Anime" to "aurora_bg_2.mp4",
+        "Nature" to "aurora_bg_3.mp4"
+    )
     val localDownloadNames = listOf(
         "aurora_bg_1.mp4",
         "aurora_bg_2.mp4",
@@ -29,7 +34,7 @@ object WallpaperLibrary {
                     found[name] = WallpaperVideo(
                         name.substringBeforeLast('.'),
                         Uri.fromFile(file),
-                        "All"
+                        categoryFor(name)
                     )
                 }
             }
@@ -60,7 +65,7 @@ object WallpaperLibrary {
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                     cursor.getLong(idIndex).toString()
                 )
-                found[name] = WallpaperVideo(name.substringBeforeLast('.'), uri, "All")
+                found[name] = WallpaperVideo(name.substringBeforeLast('.'), uri, categoryFor(name))
             }
         }
         return found
@@ -129,13 +134,22 @@ object WallpaperLibrary {
             ) {
                 val relative = child.relativeTo(root).invariantSeparatorsPath
                 destination[child.toURI().toString()] =
-                    WallpaperVideo(child.nameWithoutExtension, Uri.fromFile(child), categoryFor(relative))
+                    WallpaperVideo(
+                        child.nameWithoutExtension,
+                        Uri.fromFile(child),
+                        categoryFor(relative)
+                    )
             }
         }
     }
 
-    private fun categoryFor(path: String): String =
-        categories.drop(1).firstOrNull { category ->
+    private fun categoryFor(path: String): String {
+        val name = path.substringAfterLast('/').substringAfterLast('\\')
+        categoryVideoNames.entries.firstOrNull { (_, fileName) -> name == fileName }?.let {
+            return it.key
+        }
+        return categories.drop(1).firstOrNull { category ->
             path.split('/', '\\').any { it.equals(category, ignoreCase = true) }
         } ?: "All"
+    }
 }
