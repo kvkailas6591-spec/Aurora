@@ -9,8 +9,10 @@ import android.opengl.GLES20
 import android.opengl.GLSurfaceView
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.Surface
 import android.view.View
+import android.widget.Toast
 import android.widget.VideoView
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -23,7 +25,8 @@ class LiveWallpaperShaderEngine(
     private val glView: GLSurfaceView,
     private val fallbackView: VideoView,
     private val onVideoChanged: (Uri) -> Unit,
-    private val onPlaybackError: () -> Unit
+    private val onPlaybackError: () -> Unit,
+    private val onVideoCompleted: () -> Uri?
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val renderer = WallpaperRenderer(
@@ -156,7 +159,7 @@ class LiveWallpaperShaderEngine(
         try {
             player.setSurface(outputSurface)
             player.setVolume(0f, 0f)
-            player.isLooping = true
+            player.isLooping = false
             player.setOnPreparedListener { prepared ->
                 if (released || failed || mediaPlayer !== prepared || pendingUri != uri) {
                     return@setOnPreparedListener
@@ -164,7 +167,16 @@ class LiveWallpaperShaderEngine(
                 prepared.start()
                 currentUri = uri
                 onVideoChanged(uri)
+                showPlayingToast(uri)
                 fade(renderer.opacity, 1f, 420L)
+            }
+            player.setOnCompletionListener { completed ->
+                val nextUri = onVideoCompleted()
+                if (nextUri == null) {
+                    completed.start()
+                } else {
+                    play(nextUri)
+                }
             }
             player.setOnErrorListener { _, _, _ ->
                 if (mediaPlayer === player && pendingUri == uri) fallBackToVideoView()
@@ -188,8 +200,43 @@ class LiveWallpaperShaderEngine(
     }
 
     private fun releaseMediaPlayer() {
-        mediaPlayer?.release()
+        mediaPlayer?.let { player ->
+            try {
+                player.stop()
+            } catch (_: IllegalStateException) {
+                Unit
+            }
+            try {
+                player.reset()
+            } catch (_: IllegalStateException) {
+                Unit
+            }
+            player.release()
+        }
         mediaPlayer = null
+    }
+
+    private fun showPlayingToast(uri: Uri) {
+        val fileName = if (uri.scheme == "file") {
+            uri.lastPathSegment
+        } else {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    cursor.getString(cursor.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME))
+                } else {
+                    null
+                }
+            }
+        } ?: uri.lastPathSegment.orEmpty()
+        mainHandler.post {
+            Toast.makeText(context, "Playing: $fileName", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun playFallback(uri: Uri) {
@@ -197,12 +244,17 @@ class LiveWallpaperShaderEngine(
         fallbackView.stopPlayback()
         fallbackView.alpha = 0f
         fallbackView.setOnPreparedListener { player ->
-            player.isLooping = true
+            player.isLooping = false
             player.setVolume(0f, 0f)
             fallbackView.start()
             fallbackView.animate().alpha(1f).setDuration(420L).start()
             currentUri = uri
             onVideoChanged(uri)
+            showPlayingToast(uri)
+        }
+        fallbackView.setOnCompletionListener {
+            val nextUri = onVideoCompleted()
+            if (nextUri == null) fallbackView.start() else play(nextUri)
         }
         fallbackView.setOnErrorListener { _, _, _ ->
             fallbackView.visibility = View.GONE
