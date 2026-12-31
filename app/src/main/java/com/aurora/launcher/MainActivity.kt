@@ -171,11 +171,11 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         activityResumed = true
         hideSystemBars()
-        shaderEngine.resume()
         wakeFromAmbient()
         resetIdleTimer()
         resetTileAnimations()
         loadWallpaperFromPreferences()
+        shaderEngine.resume()
         scheduleGreetingUpdate()
         scheduleAutoTimeMode()
     }
@@ -1290,7 +1290,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openSystemSetting(action: String): Boolean =
-        startIntentSafely(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        startIntentSafely(Intent(action))
 
     private fun startIntentSafely(intent: Intent): Boolean = try {
         startActivity(intent)

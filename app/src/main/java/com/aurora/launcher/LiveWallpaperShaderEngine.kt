@@ -37,12 +37,13 @@ class LiveWallpaperShaderEngine(
     private var ready = false
     private var failed = false
     private var released = false
+    private var paused = true
     private var fadeAnimator: ValueAnimator? = null
 
     init {
         glView.setEGLContextClientVersion(2)
         glView.setEGLConfigChooser(8, 8, 8, 8, 0, 0)
-        glView.preserveEGLContextOnPause = true
+        glView.preserveEGLContextOnPause = false
         glView.setRenderer(renderer)
         glView.renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         glView.visibility = View.VISIBLE
@@ -56,8 +57,8 @@ class LiveWallpaperShaderEngine(
         glView.alpha = if (failed) 0f else 1f
         fallbackView.visibility = if (failed) View.VISIBLE else View.GONE
         if (failed) {
-            playFallback(uri)
-        } else if (ready) {
+            if (!paused) playFallback(uri)
+        } else if (!paused && ready) {
             switchVideo(uri)
         }
     }
@@ -80,25 +81,28 @@ class LiveWallpaperShaderEngine(
     }
 
     fun pause() {
-        try {
-            mediaPlayer?.pause()
-        } catch (_: IllegalStateException) {
-            Unit
-        }
-        if (fallbackView.isPlaying) fallbackView.pause()
+        if (paused) return
+        paused = true
+        fadeAnimator?.cancel()
+        fadeAnimator = null
+        releaseMediaPlayer()
+        fallbackView.stopPlayback()
+        renderer.opacity = 0f
+        ready = false
+        outputSurface?.release()
+        outputSurface = null
         glView.onPause()
     }
 
     fun resume() {
+        if (!paused || released) return
+        paused = false
         glView.onResume()
+        val uri = pendingUri ?: currentUri ?: return
         if (failed) {
-            if (!fallbackView.isPlaying && currentUri != null) fallbackView.start()
+            playFallback(uri)
         } else {
-            try {
-                mediaPlayer?.start()
-            } catch (_: IllegalStateException) {
-                Unit
-            }
+            if (ready) switchVideo(uri)
         }
     }
 
@@ -123,7 +127,7 @@ class LiveWallpaperShaderEngine(
     }
 
     private fun switchVideo(uri: Uri) {
-        if (released || failed) return
+        if (released || paused || failed) return
         if (uri == currentUri && mediaPlayer != null) {
             try {
                 if (mediaPlayer?.isPlaying == false) mediaPlayer?.start()
@@ -150,7 +154,7 @@ class LiveWallpaperShaderEngine(
     }
 
     private fun prepareVideo(uri: Uri) {
-        if (released || failed) return
+        if (released || paused || failed) return
         pendingUri = uri
         val player = android.media.MediaPlayer().also { mediaPlayer = it }
         try {
@@ -158,7 +162,7 @@ class LiveWallpaperShaderEngine(
             player.setVolume(0f, 0f)
             player.isLooping = true
             player.setOnPreparedListener { prepared ->
-                if (released || failed || mediaPlayer !== prepared || pendingUri != uri) {
+                if (released || paused || failed || mediaPlayer !== prepared || pendingUri != uri) {
                     return@setOnPreparedListener
                 }
                 prepared.start()
@@ -193,10 +197,12 @@ class LiveWallpaperShaderEngine(
     }
 
     private fun playFallback(uri: Uri) {
+        if (released || paused) return
         fallbackView.animate().cancel()
         fallbackView.stopPlayback()
         fallbackView.alpha = 0f
         fallbackView.setOnPreparedListener { player ->
+            if (paused || released) return@setOnPreparedListener
             player.isLooping = true
             player.setVolume(0f, 0f)
             fallbackView.start()
@@ -403,13 +409,15 @@ class LiveWallpaperShaderEngine(
                 uniform float uOpacity;
                 varying vec2 vTexCoord;
                 void main() {
-                    vec3 center = texture2D(uTexture, vTexCoord).rgb;
-                    vec3 north = texture2D(uTexture, vTexCoord + vec2(0.0, uTexel.y)).rgb;
-                    vec3 south = texture2D(uTexture, vTexCoord - vec2(0.0, uTexel.y)).rgb;
-                    vec3 east = texture2D(uTexture, vTexCoord + vec2(uTexel.x, 0.0)).rgb;
-                    vec3 west = texture2D(uTexture, vTexCoord - vec2(uTexel.x, 0.0)).rgb;
-                    vec3 soft = (north + south + east + west) * 0.25;
-                    vec3 color = mix(center + (center - soft) * uSharpness, soft, uBlur);
+                    vec3 color = texture2D(uTexture, vTexCoord).rgb;
+                    if (uSharpness > 0.0 || uBlur > 0.0) {
+                        vec3 north = texture2D(uTexture, vTexCoord + vec2(0.0, uTexel.y)).rgb;
+                        vec3 south = texture2D(uTexture, vTexCoord - vec2(0.0, uTexel.y)).rgb;
+                        vec3 east = texture2D(uTexture, vTexCoord + vec2(uTexel.x, 0.0)).rgb;
+                        vec3 west = texture2D(uTexture, vTexCoord - vec2(uTexel.x, 0.0)).rgb;
+                        vec3 soft = (north + south + east + west) * 0.25;
+                        color = mix(color + (color - soft) * uSharpness, soft, uBlur);
+                    }
                     color = (color - 0.5) * uContrast + 0.5;
                     color *= uBrightness;
                     float luma = dot(color, vec3(0.2126, 0.7152, 0.0722));

@@ -26,7 +26,6 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:stateNotNeeded="true"
-            android:clearTaskOnLaunch="true"
             android:hardwareAccelerated="true"
             android:excludeFromRecents="true"
             android:screenOrientation="landscape">
