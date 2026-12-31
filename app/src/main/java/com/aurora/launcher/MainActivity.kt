@@ -771,7 +771,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("Choose Wallpaper")
             .setItems(videos.map { it.title }.toTypedArray()) { _, selected ->
-                selectVideoWallpaper(videos[selected].uri, videos[selected].title)
+                selectVideoWallpaper(videos[selected].uri, videos[selected].fileName)
             }
             .setNeutralButton("Categories") { _, _ -> showWallpaperCategories() }
             .setNegativeButton("Animated Aurora") { _, _ -> selectAnimatedWallpaper() }
@@ -786,8 +786,7 @@ class MainActivity : AppCompatActivity() {
                     .putString(KEY_WALLPAPER_CATEGORY, WallpaperLibrary.categories[selected])
                     .apply()
                 refreshControlCenter()
-                val videos = discoverVideoPlaylist()
-                videos.firstOrNull()?.let { selectVideoWallpaper(it.uri, it.title) }
+                selectWallpaperCategory(WallpaperLibrary.categories[selected])
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -809,9 +808,37 @@ class MainActivity : AppCompatActivity() {
         return if (selected == "All") videos else videos.filter { it.category == selected }
     }
 
-    private fun selectVideoWallpaper(uri: Uri, title: String? = null) {
+    private fun selectWallpaperCategory(category: String) {
+        if (!hasVideoPermission()) {
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val videos = discoverVideoPlaylist()
+        if (category == "All") {
+            if (videos.isEmpty()) {
+                showWallpaperFallback()
+                showToast("No readable wallpapers found")
+                return
+            }
+            WallpaperManagerHelper.saveLiveWallpaper(this, videos.first().uri, profiles.activeId)
+            loadPlaylist(videos)
+            return
+        }
+        val expectedName = WallpaperLibrary.expectedFileName(category) ?: return
+        val wallpaper = videos.firstOrNull { it.fileName.equals(expectedName, ignoreCase = true) }
+        if (wallpaper == null) {
+            showWallpaperFallback()
+            showToast("Missing: $expectedName in Download/ or Pictures/wallpapers/")
+            return
+        }
+        WallpaperManagerHelper.saveLiveWallpaper(this, wallpaper.uri, profiles.activeId)
+        loadVideo(wallpaper.uri, wallpaper.fileName)
+        refreshControlCenter()
+    }
+
+    private fun selectVideoWallpaper(uri: Uri, fileName: String) {
         WallpaperManagerHelper.saveLiveWallpaper(this, uri, profiles.activeId)
-        loadVideo(uri, title?.let { "Wallpaper: $it" })
+        loadVideo(uri, fileName)
         refreshControlCenter()
     }
 
@@ -824,8 +851,7 @@ class MainActivity : AppCompatActivity() {
         val wallpaper = WallpaperLibrary.downloadWallpaper(index)
         if (wallpaper == null) {
             val expectedName = "aurora_bg_${index + 1}.mp4"
-            val missing = if (index == 0) "$expectedName (or aurora_bg.mp4)" else expectedName
-            showToast("Missing $missing in Download/")
+            showToast("Missing: $expectedName in Download/")
             return
         }
         WallpaperManagerHelper.saveDownloadWallpaper(
@@ -834,7 +860,7 @@ class MainActivity : AppCompatActivity() {
             index,
             profiles.activeId
         )
-        loadVideo(wallpaper.uri, "Wallpaper ${index + 1} selected")
+        loadVideo(wallpaper.uri, wallpaper.fileName)
         refreshControlCenter()
     }
 
@@ -898,41 +924,52 @@ class MainActivity : AppCompatActivity() {
                 if (selectedIndex in 0..2) {
                     val selectedDownload = WallpaperLibrary.downloadWallpaper(selectedIndex)
                     if (selectedDownload != null) {
-                        loadVideo(selectedDownload.uri)
+                        loadVideo(selectedDownload.uri, selectedDownload.fileName)
                     } else {
                         showWallpaperFallback()
                         val expectedName = "aurora_bg_${selectedIndex + 1}.mp4"
-                        val missing = if (selectedIndex == 0) {
-                            "$expectedName (or aurora_bg.mp4)"
-                        } else {
-                            expectedName
-                        }
-                        showToast("Missing $missing in Download/")
+                        showToast("Missing: $expectedName in Download/")
                     }
                     return
                 }
                 val playlist = discoverVideoPlaylist()
                 val saved = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
                 val selected = playlist.firstOrNull { it.uri == saved } ?: playlist.firstOrNull()
-                if (selected != null) {
+                if (selectedWallpaperCategory() == "All" && playlist.isNotEmpty()) {
+                    val startUri = playlist.firstOrNull { it.uri == saved }?.uri
+                    WallpaperManagerHelper.saveLiveWallpaper(
+                        this,
+                        startUri ?: playlist.first().uri,
+                        profiles.activeId
+                    )
+                    loadPlaylist(playlist, startUri)
+                } else if (selected != null) {
                     WallpaperManagerHelper.saveLiveWallpaper(this, selected.uri, profiles.activeId)
-                    loadVideo(selected.uri)
+                    loadVideo(selected.uri, selected.fileName)
                 } else {
                     showWallpaperFallback()
+                    val expectedName = WallpaperLibrary.expectedFileName(selectedWallpaperCategory())
+                    if (expectedName != null) {
+                        showToast("Missing: $expectedName in Download/ or Pictures/wallpapers/")
+                    }
                 }
             }
             else -> showAnimatedBackground()
         }
     }
 
-    private fun loadVideo(uri: Uri, successMessage: String? = null) {
+    private fun loadVideo(uri: Uri, fileName: String) {
         bgImage.visibility = View.GONE
         bgAurora.visibility = View.GONE
         shaderEngine.setAdjustments(PictureSettingsStore.load(this))
-        shaderEngine.play(uri)
-        if (successMessage != null) {
-            handler.postDelayed({ showToast(successMessage) }, 450L)
-        }
+        shaderEngine.play(uri, fileName)
+    }
+
+    private fun loadPlaylist(videos: List<WallpaperVideo>, startUri: Uri? = null) {
+        bgImage.visibility = View.GONE
+        bgAurora.visibility = View.GONE
+        shaderEngine.setAdjustments(PictureSettingsStore.load(this))
+        shaderEngine.playPlaylist(videos, startUri)
     }
 
     private fun applyStaticWallpaper(uri: Uri) {
@@ -1105,7 +1142,7 @@ class MainActivity : AppCompatActivity() {
         val video = discoverVideoPlaylist().firstOrNull()
         if (video != null && video.uri != WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)) {
             WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
-            loadVideo(video.uri)
+            loadVideo(video.uri, video.fileName)
         }
         refreshControlCenter()
     }

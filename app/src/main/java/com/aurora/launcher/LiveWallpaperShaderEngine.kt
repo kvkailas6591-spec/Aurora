@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Surface
 import android.view.View
+import android.widget.Toast
 import android.widget.VideoView
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -33,7 +34,11 @@ class LiveWallpaperShaderEngine(
     private var mediaPlayer: android.media.MediaPlayer? = null
     private var outputSurface: Surface? = null
     private var pendingUri: Uri? = null
+    private var pendingFileName = ""
     private var currentUri: Uri? = null
+    private var playlist: List<WallpaperVideo> = emptyList()
+    private var playlistIndex = 0
+    private var pendingLooping = true
     private var ready = false
     private var failed = false
     private var released = false
@@ -51,16 +56,34 @@ class LiveWallpaperShaderEngine(
         fallbackView.visibility = View.GONE
     }
 
-    fun play(uri: Uri) {
+    fun play(uri: Uri, fileName: String = uri.lastPathSegment.orEmpty()) {
+        playlist = emptyList()
+        beginPlayback(uri, fileName, looping = true)
+    }
+
+    fun playPlaylist(videos: List<WallpaperVideo>, startUri: Uri? = null) {
+        if (videos.isEmpty()) {
+            stop()
+            return
+        }
+        playlist = videos
+        playlistIndex = videos.indexOfFirst { it.uri == startUri }.takeIf { it >= 0 } ?: 0
+        val video = playlist[playlistIndex]
+        beginPlayback(video.uri, video.fileName, looping = false)
+    }
+
+    private fun beginPlayback(uri: Uri, fileName: String, looping: Boolean) {
         val generation = ++playbackGeneration
         pendingUri = uri
+        pendingFileName = fileName
+        pendingLooping = looping
         fadeAnimator?.cancel()
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
         fallbackView.animate().cancel()
         fallbackView.stopPlayback()
         fallbackView.setOnPreparedListener(null)
         fallbackView.setOnErrorListener(null)
+        fallbackView.setOnCompletionListener(null)
         currentUri = null
         renderer.opacity = 0f
         glView.visibility = if (failed) View.GONE else View.VISIBLE
@@ -81,11 +104,12 @@ class LiveWallpaperShaderEngine(
     fun stop() {
         playbackGeneration++
         fadeAnimator?.cancel()
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
+        playlist = emptyList()
         fallbackView.stopPlayback()
         fallbackView.setOnPreparedListener(null)
         fallbackView.setOnErrorListener(null)
+        fallbackView.setOnCompletionListener(null)
         currentUri = null
         pendingUri = null
         fallbackView.visibility = View.GONE
@@ -119,9 +143,11 @@ class LiveWallpaperShaderEngine(
 
     fun release() {
         released = true
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
         fallbackView.stopPlayback()
+        fallbackView.setOnPreparedListener(null)
+        fallbackView.setOnErrorListener(null)
+        fallbackView.setOnCompletionListener(null)
         outputSurface?.release()
         outputSurface = null
         renderer.release()
@@ -149,13 +175,17 @@ class LiveWallpaperShaderEngine(
         try {
             player.setSurface(outputSurface)
             player.setVolume(0f, 0f)
-            player.isLooping = true
+            player.isLooping = pendingLooping
             player.setOnPreparedListener { prepared ->
                 if (released || failed || generation != playbackGeneration) return@setOnPreparedListener
                 prepared.start()
                 currentUri = uri
                 onVideoChanged(uri)
+                Toast.makeText(context, "Playing: $pendingFileName", Toast.LENGTH_SHORT).show()
                 fade(renderer.opacity, 1f, 420L)
+            }
+            player.setOnCompletionListener {
+                if (generation == playbackGeneration) advancePlaylist()
             }
             player.setOnErrorListener { _, _, _ ->
                 fallBackToVideoView(generation)
@@ -172,8 +202,7 @@ class LiveWallpaperShaderEngine(
         if (failed || released || generation != playbackGeneration) return
         failed = true
         ready = false
-        mediaPlayer?.release()
-        mediaPlayer = null
+        releaseMediaPlayer()
         glView.visibility = View.GONE
         fallbackView.visibility = View.VISIBLE
         pendingUri?.let { playFallback(it, generation) }
@@ -185,13 +214,15 @@ class LiveWallpaperShaderEngine(
         fallbackView.alpha = 0f
         fallbackView.setOnPreparedListener { player ->
             if (released || generation != playbackGeneration) return@setOnPreparedListener
-            player.isLooping = true
+            player.isLooping = pendingLooping
             player.setVolume(0f, 0f)
             fallbackView.start()
             fallbackView.animate().alpha(1f).setDuration(420L).start()
             currentUri = uri
             onVideoChanged(uri)
+            Toast.makeText(context, "Playing: $pendingFileName", Toast.LENGTH_SHORT).show()
         }
+        fallbackView.setOnCompletionListener { advancePlaylist() }
         fallbackView.setOnErrorListener { _, _, _ ->
             if (generation != playbackGeneration) return@setOnErrorListener true
             fallbackView.visibility = View.GONE
@@ -206,6 +237,32 @@ class LiveWallpaperShaderEngine(
                 onPlaybackError()
             }
         }
+    }
+
+    private fun advancePlaylist() {
+        if (playlist.isEmpty() || released) return
+        playlistIndex = (playlistIndex + 1) % playlist.size
+        val next = playlist[playlistIndex]
+        beginPlayback(next.uri, next.fileName, looping = false)
+    }
+
+    private fun releaseMediaPlayer() {
+        val player = mediaPlayer ?: return
+        mediaPlayer = null
+        player.setOnPreparedListener(null)
+        player.setOnCompletionListener(null)
+        player.setOnErrorListener(null)
+        try {
+            player.stop()
+        } catch (_: IllegalStateException) {
+            Unit
+        }
+        try {
+            player.reset()
+        } catch (_: IllegalStateException) {
+            Unit
+        }
+        player.release()
     }
 
     private fun fade(from: Float, to: Float, duration: Long, end: (() -> Unit)? = null) {
