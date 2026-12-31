@@ -612,7 +612,7 @@ class MainActivity : AppCompatActivity() {
             progress = ((value * 100f) - minimum).toInt().coerceIn(0, max)
             isFocusable = true
             isClickable = true
-            isDefaultFocusHighlightEnabled = false
+            setDefaultFocusHighlightEnabled(false)
             progressTintList = android.content.res.ColorStateList.valueOf(AdaptiveColorExtractor.currentColor(this@MainActivity))
             thumbTintList = progressTintList
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
@@ -658,7 +658,7 @@ class MainActivity : AppCompatActivity() {
         background = glassBackground(active)
         isFocusable = true
         isClickable = true
-        isDefaultFocusHighlightEnabled = false
+        setDefaultFocusHighlightEnabled(false)
         this.minHeight = dp(minHeight)
         setOnFocusChangeListener { view, focused ->
             view.applyTvOSFocus(focused, 1.05f)
