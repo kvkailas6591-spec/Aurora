@@ -20,7 +20,6 @@ class AppAdapter(
 
     class AppVH(itemView: View) : RecyclerView.ViewHolder(itemView) {
         val imgBanner: ImageView = itemView.findViewById(R.id.imgBanner)
-        val appGlow: AdaptiveGlowView = itemView.findViewById(R.id.appGlow)
         val appName: TextView = itemView.findViewById(R.id.tvAppName)
         val addApp: TextView = itemView.findViewById(R.id.tvAddApp)
     }
@@ -32,16 +31,14 @@ class AppAdapter(
     }
 
     override fun onBindViewHolder(holder: AppVH, position: Int) {
-        holder.itemView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
         if (includeAddTile && position == apps.size) {
             holder.itemView.tag = null
             holder.itemView.setOnLongClickListener(null)
             holder.imgBanner.visibility = View.GONE
-            holder.appGlow.visibility = View.GONE
             holder.appName.visibility = View.GONE
             holder.addApp.visibility = View.VISIBLE
             holder.itemView.setOnFocusChangeListener { view, focused ->
-                view.applyTvOSFocus(focused, 1.12f)
+                view.applyTvOSFocus(focused, 1.05f)
                 if (focused) view.playSoundEffect(SoundEffectConstants.CLICK)
             }
             holder.itemView.setOnClickListener { onAddAppClicked() }
@@ -58,20 +55,13 @@ class AppAdapter(
 
         holder.addApp.visibility = View.GONE
         holder.imgBanner.visibility = View.VISIBLE
-        holder.appGlow.visibility = View.VISIBLE
-        holder.appGlow.alpha = 0f
         holder.appName.visibility = View.VISIBLE
         holder.imgBanner.setImageDrawable(info.loadIcon(pm))
         holder.appName.text = label
-        holder.appGlow.setAccentColor(AdaptiveColorExtractor.currentColor(context))
 
         holder.itemView.setOnFocusChangeListener { view, hasFocus ->
-            view.applyTvOSFocus(hasFocus, 1.12f)
-            holder.appGlow.animate().cancel()
-            holder.appGlow.animate().alpha(if (hasFocus) 1f else 0f)
-                .setDuration(180L).start()
+            view.applyTvOSFocus(hasFocus, 1.05f)
             if (hasFocus) {
-                holder.appGlow.setAccentColor(AdaptiveColorExtractor.currentColor(context))
                 view.playSoundEffect(SoundEffectConstants.CLICK)
                 onAppFocused(label)
             }
