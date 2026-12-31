@@ -30,22 +30,24 @@ object WallpaperLibrary {
         val found = linkedMapOf<String, WallpaperVideo>()
 
         if (Build.VERSION.SDK_INT < 29) {
+            val filesByName = downloads.listFiles()?.associateBy { it.name.lowercase() }
             localDownloadNames.forEach { name ->
-                val file = File(downloads, name)
-                if (file.isFile && file.canRead()) {
-                    found[name] = WallpaperVideo(
-                        name.substringBeforeLast('.'),
-                        Uri.fromFile(file),
-                        categoryFor(name)
-                    )
-                }
+                val file = File(downloads, name).takeIf { it.isFile && it.canRead() }
+                    ?: filesByName?.get(name)?.takeIf { it.isFile && it.canRead() }
+                    ?: return@forEach
+                found[name] = WallpaperVideo(
+                    file.name.substringBeforeLast('.'),
+                    Uri.fromFile(file),
+                    categoryFor(file.name)
+                )
             }
             return found
         }
 
         val pathColumn = MediaStore.MediaColumns.RELATIVE_PATH
         val placeholders = localDownloadNames.joinToString(",") { "?" }
-        val selection = "${MediaStore.Video.Media.DISPLAY_NAME} IN ($placeholders) AND $pathColumn = ?"
+        val selection =
+            "${MediaStore.Video.Media.DISPLAY_NAME} COLLATE NOCASE IN ($placeholders) AND $pathColumn = ?"
         val selectionArgs = localDownloadNames.toTypedArray() + "${downloads.name}/"
         context.contentResolver.query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
@@ -62,12 +64,14 @@ object WallpaperLibrary {
             val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
             while (cursor.moveToNext()) {
                 val name = cursor.getString(nameIndex) ?: continue
-                if (name !in localDownloadNames) continue
+                val normalizedName = name.lowercase()
+                if (normalizedName !in localDownloadNames) continue
                 val uri = Uri.withAppendedPath(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                     cursor.getLong(idIndex).toString()
                 )
-                found[name] = WallpaperVideo(name.substringBeforeLast('.'), uri, categoryFor(name))
+                found[normalizedName] =
+                    WallpaperVideo(name.substringBeforeLast('.'), uri, categoryFor(name))
             }
         }
         return found
@@ -147,7 +151,10 @@ object WallpaperLibrary {
 
     private fun categoryFor(path: String): String {
         val name = path.substringAfterLast('/').substringAfterLast('\\')
-        categoryVideoNames.entries.firstOrNull { (_, fileName) -> name == fileName }?.let {
+        val normalizedName = name.lowercase()
+        categoryVideoNames.entries.firstOrNull { (_, fileName) ->
+            normalizedName == fileName.lowercase()
+        }?.let {
             return it.key
         }
         return categories.drop(1).firstOrNull { category ->
