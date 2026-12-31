@@ -14,12 +14,14 @@ object WallpaperLibrary {
     private val categoryVideoNames = mapOf(
         "F1" to "aurora_bg_1.mp4",
         "Anime" to "aurora_bg_2.mp4",
-        "Nature" to "aurora_bg_3.mp4"
+        "Nature" to "aurora_bg_3.mp4",
+        "Night City" to "aurora_bg_4.mp4"
     )
     val localDownloadNames = listOf(
         "aurora_bg_1.mp4",
         "aurora_bg_2.mp4",
         "aurora_bg_3.mp4",
+        "aurora_bg_4.mp4",
         "aurora_bg.mp4"
     )
 

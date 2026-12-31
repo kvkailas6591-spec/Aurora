@@ -802,6 +802,7 @@ class MainActivity : AppCompatActivity() {
                 "aurora_bg_1.mp4" -> "Wallpaper 1"
                 "aurora_bg_2.mp4" -> "Wallpaper 2"
                 "aurora_bg_3.mp4" -> "Wallpaper 3"
+                "aurora_bg_4.mp4" -> "Wallpaper 4"
                 else -> "aurora_bg.mp4"
             }
         } + libraryVideos.map { it.title }
@@ -811,7 +812,7 @@ class MainActivity : AppCompatActivity() {
                 if (selected < localVideos.size) {
                     val (name, video) = localVideos[selected]
                     val index = name.removePrefix("aurora_bg_").removeSuffix(".mp4").toIntOrNull()
-                    if (index != null) {
+                    if (index != null && index in 1..3) {
                         selectLocalWallpaper(index)
                     } else {
                         selectVideoWallpaper(video.uri, name)
@@ -930,7 +931,7 @@ class MainActivity : AppCompatActivity() {
                 loadVideo(local.getValue("aurora_bg.mp4").uri, "aurora_bg.mp4 selected")
                 refreshControlCenter()
             } else {
-                showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, aurora_bg_3.mp4, or aurora_bg.mp4 in Download/")
+                showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, aurora_bg_3.mp4, aurora_bg_4.mp4, or aurora_bg.mp4 in Download/")
             }
             return
         }
