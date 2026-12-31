@@ -81,6 +81,8 @@ class MainActivity : AppCompatActivity() {
     private var controlPanelOpen = false
     private var ambientMode = false
     private var screenReceiverRegistered = false
+    private var activeVideoPlaylist: List<WallpaperVideo> = emptyList()
+    private var activeVideoPlaylistIndex = -1
     private var allApps: List<ResolveInfo> = emptyList()
     private var lastInteractionAtMillis = 0L
 
@@ -140,6 +142,9 @@ class MainActivity : AppCompatActivity() {
             {
                 showWallpaperFallback()
                 showToast("Unable to play the selected wallpaper")
+            },
+            {
+                advanceVideoPlaylist()
             }
         )
         shaderEngine.setAdjustments(PictureSettingsStore.load(this))
@@ -788,10 +793,12 @@ class MainActivity : AppCompatActivity() {
             showToast("Unable to scan Download/ for wallpapers")
             return
         }
-        val localVideos = WallpaperLibrary.localDownloadNames.mapNotNull { name ->
-            local[name]?.let { name to it }
-        }
-        val libraryVideos = discoverVideoPlaylist()
+        val localVideos = local.values
+            .sortedBy { it.fileName.lowercase() }
+            .map { it.fileName to it }
+        val localFileNames = local.values.map { it.fileName.lowercase() }.toSet()
+        val libraryVideos = WallpaperLibrary.scan(this)
+            .filterNot { it.fileName.lowercase() in localFileNames }
         if (localVideos.isEmpty() && libraryVideos.isEmpty()) {
             showToast("No readable wallpapers found in Download/ or Pictures/wallpapers")
             requestVideoPermissionIfNeeded()
@@ -811,15 +818,16 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels.toTypedArray()) { _, selected ->
                 if (selected < localVideos.size) {
                     val (name, video) = localVideos[selected]
-                    val index = name.removePrefix("aurora_bg_").removeSuffix(".mp4").toIntOrNull()
-                    if (index != null && index in 1..3) {
+                    val index = name.lowercase().removePrefix("aurora_bg_")
+                        .removeSuffix(".mp4").toIntOrNull()
+                    if (index != null && index in 1..4) {
                         selectLocalWallpaper(index)
                     } else {
-                        selectVideoWallpaper(video.uri, name)
+                        selectVideoWallpaper(video.uri)
                     }
                 } else {
                     val video = libraryVideos[selected - localVideos.size]
-                    selectVideoWallpaper(video.uri, video.title)
+                    selectVideoWallpaper(video.uri)
                 }
             }
             .setNeutralButton("Categories") { _, _ -> showWallpaperCategories() }
@@ -848,42 +856,64 @@ class MainActivity : AppCompatActivity() {
         }
         val videos = discoverVideoPlaylist(category)
         if (videos.isEmpty()) {
-            showToast("No wallpapers assigned to $category; keeping the current wallpaper")
+            val requiredFile = WallpaperLibrary.categoryFileName(category)
+            if (requiredFile != null) {
+                showToast("Missing: $requiredFile in Download/ or Pictures/wallpapers/")
+            } else {
+                showToast("No readable wallpapers found in Download/ or Pictures/wallpapers/")
+            }
             return
         }
         val selected = if (category == "All") {
             val current = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
-            videos.firstOrNull { it.uri != current } ?: videos.first()
+            val currentIndex = videos.indexOfFirst { it.uri == current }
+            videos[(currentIndex + 1).mod(videos.size)]
         } else {
             videos.first()
         }
-        selectVideoWallpaper(selected.uri, selected.title)
+        selectVideoWallpaper(selected.uri)
+        activeVideoPlaylist = if (category == "All") videos else listOf(selected)
+        activeVideoPlaylistIndex = activeVideoPlaylist.indexOf(selected)
     }
 
     private fun selectedWallpaperCategory(): String =
         appPreferences().getString(KEY_WALLPAPER_CATEGORY, "All") ?: "All"
 
+    private fun findLocalVideo(videos: Collection<WallpaperVideo>, fileName: String): WallpaperVideo? =
+        videos.firstOrNull { it.fileName.lowercase() == fileName.lowercase() }
+
     private fun discoverVideoPlaylist(category: String = selectedWallpaperCategory()): List<WallpaperVideo> {
         if (!hasVideoPermission()) return emptyList()
         val videos = try {
-            val local = WallpaperLibrary.scanLocalDownloads(this).values
-            val library = WallpaperLibrary.scan(this)
-            (local + library).distinctBy { it.uri }
+            WallpaperLibrary.scanLocalDownloads(this).values.toList()
         } catch (_: SecurityException) {
             emptyList()
         } catch (_: IllegalArgumentException) {
             emptyList()
         }
-        return if (category == "All") videos else videos.filter { it.category == category }
+        val requiredFile = WallpaperLibrary.categoryFileName(category)
+        return if (category == "All" || requiredFile == null) {
+            videos.sortedBy { it.fileName.lowercase() }
+        } else {
+            videos.filter { it.fileName.lowercase() == requiredFile.lowercase() }
+        }
     }
 
-    private fun selectVideoWallpaper(uri: Uri, title: String? = null) {
+    private fun selectVideoWallpaper(uri: Uri) {
         WallpaperManagerHelper.saveLiveWallpaper(this, uri, profiles.activeId)
-        loadVideo(uri, title?.let { "Wallpaper: $it" })
+        loadVideo(uri)
+    }
+
+    private fun advanceVideoPlaylist(): Uri? {
+        if (activeVideoPlaylist.isEmpty()) return null
+        activeVideoPlaylistIndex = (activeVideoPlaylistIndex + 1).mod(activeVideoPlaylist.size)
+        val next = activeVideoPlaylist[activeVideoPlaylistIndex]
+        WallpaperManagerHelper.saveLiveWallpaper(this, next.uri, profiles.activeId)
+        return next.uri
     }
 
     private fun selectLocalWallpaper(index: Int) {
-        if (index !in 1..3) return
+        if (index !in 1..4) return
         if (!hasVideoPermission()) {
             requestVideoPermissionIfNeeded()
             return
@@ -896,19 +926,13 @@ class MainActivity : AppCompatActivity() {
             requestVideoPermissionIfNeeded()
             return
         }
-        val selected = local[name]
-        val wallpaper = selected ?: local["aurora_bg.mp4"]
+        val wallpaper = findLocalVideo(local.values, name)
         if (wallpaper == null) {
-            showToast("$name missing in Download/")
+            showToast("Missing: $name in Download/ or Pictures/wallpapers/")
             return
         }
         WallpaperManagerHelper.saveLocalWallpaper(this, wallpaper.uri, index, profiles.activeId)
-        if (selected == null) {
-            loadVideo(wallpaper.uri)
-            showToast("$name missing in Download/; using aurora_bg.mp4")
-        } else {
-            loadVideo(wallpaper.uri, "Wallpaper $index selected")
-        }
+        loadVideo(wallpaper.uri)
         refreshControlCenter()
     }
 
@@ -917,27 +941,23 @@ class MainActivity : AppCompatActivity() {
             requestVideoPermissionIfNeeded()
             return
         }
-        val local = try {
-            WallpaperLibrary.scanLocalDownloads(this)
+        val videos = try {
+            discoverVideoPlaylist("All")
         } catch (_: SecurityException) {
             showToast("Video access is required to read wallpapers from Download/")
             requestVideoPermissionIfNeeded()
             return
         }
-        val available = (1..3).filter { "aurora_bg_$it.mp4" in local }
-        if (available.isEmpty()) {
-            if ("aurora_bg.mp4" in local) {
-                WallpaperManagerHelper.saveLiveWallpaper(this, local.getValue("aurora_bg.mp4").uri, profiles.activeId)
-                loadVideo(local.getValue("aurora_bg.mp4").uri, "aurora_bg.mp4 selected")
-                refreshControlCenter()
-            } else {
-                showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, aurora_bg_3.mp4, aurora_bg_4.mp4, or aurora_bg.mp4 in Download/")
-            }
+        if (videos.isEmpty()) {
+            showToast("No readable wallpapers found in Download/ or Pictures/wallpapers")
             return
         }
-        val current = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
-        val next = available.firstOrNull { it > (current ?: 0) } ?: available.first()
-        selectLocalWallpaper(next)
+        val current = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
+        val currentIndex = videos.indexOfFirst { it.uri == current }
+        val selected = videos[(currentIndex + 1).mod(videos.size)]
+        selectVideoWallpaper(selected.uri)
+        activeVideoPlaylist = videos
+        activeVideoPlaylistIndex = videos.indexOf(selected)
     }
 
     private fun selectAnimatedWallpaper() {
@@ -987,12 +1007,9 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 if (localIndex != null) {
-                    val selectedLocal = local["aurora_bg_$localIndex.mp4"]
-                    val selected = selectedLocal ?: local["aurora_bg.mp4"]
+                    val requiredName = "aurora_bg_$localIndex.mp4"
+                    val selected = findLocalVideo(local.values, requiredName)
                     if (selected != null) {
-                        if (selectedLocal == null) {
-                            showToast("aurora_bg_$localIndex.mp4 missing in Download/; using aurora_bg.mp4")
-                        }
                         WallpaperManagerHelper.saveLocalWallpaper(
                             this,
                             selected.uri,
@@ -1002,12 +1019,14 @@ class MainActivity : AppCompatActivity() {
                         loadVideo(selected.uri)
                         return
                     }
-                    showToast("aurora_bg_$localIndex.mp4 missing in Download/")
+                    showToast("Missing: $requiredName in Download/ or Pictures/wallpapers/")
+                    showWallpaperFallback()
+                    return
                 } else {
                     val savedUri = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
                     if (savedUri == null) {
-                        val firstLocal = (1..3).firstNotNullOfOrNull { index ->
-                            local["aurora_bg_$index.mp4"]?.let { index to it }
+                        val firstLocal = (1..4).firstNotNullOfOrNull { index ->
+                            findLocalVideo(local.values, "aurora_bg_$index.mp4")?.let { index to it }
                         }
                         if (firstLocal != null) {
                             WallpaperManagerHelper.saveLocalWallpaper(
@@ -1017,11 +1036,6 @@ class MainActivity : AppCompatActivity() {
                                 profiles.activeId
                             )
                             loadVideo(firstLocal.second.uri)
-                            return
-                        }
-                        local["aurora_bg.mp4"]?.let { video ->
-                            WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
-                            loadVideo(video.uri)
                             return
                         }
                     }
@@ -1047,6 +1061,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadVideo(uri: Uri, successMessage: String? = null) {
+        activeVideoPlaylist = emptyList()
+        activeVideoPlaylistIndex = -1
         bgImage.visibility = View.GONE
         bgAurora.visibility = View.GONE
         shaderEngine.setAdjustments(PictureSettingsStore.load(this))

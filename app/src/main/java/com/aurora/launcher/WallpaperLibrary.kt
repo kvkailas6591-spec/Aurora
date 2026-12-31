@@ -7,7 +7,12 @@ import android.os.Environment
 import android.provider.MediaStore
 import java.io.File
 
-data class WallpaperVideo(val title: String, val uri: Uri, val category: String)
+data class WallpaperVideo(
+    val title: String,
+    val uri: Uri,
+    val category: String,
+    val fileName: String = title
+)
 
 object WallpaperLibrary {
     val categories = listOf("All", "F1", "Anime", "Night City", "Nature")
@@ -17,57 +22,57 @@ object WallpaperLibrary {
         "Nature" to "aurora_bg_3.mp4",
         "Night City" to "aurora_bg_4.mp4"
     )
-    val localDownloadNames = listOf(
-        "aurora_bg_1.mp4",
-        "aurora_bg_2.mp4",
-        "aurora_bg_3.mp4",
-        "aurora_bg_4.mp4",
-        "aurora_bg.mp4"
-    )
+    fun categoryFileName(category: String): String? = categoryVideoNames[category]
 
     fun scanLocalDownloads(context: Context): Map<String, WallpaperVideo> {
         val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val picturesWallpapers = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            "wallpapers"
+        )
+        val roots = listOf(downloads, picturesWallpapers)
         val found = linkedMapOf<String, WallpaperVideo>()
 
         if (Build.VERSION.SDK_INT < 29) {
-            localDownloadNames.forEach { name ->
-                val file = File(downloads, name)
-                if (file.isFile && file.canRead()) {
-                    found[name] = WallpaperVideo(
-                        name.substringBeforeLast('.'),
-                        Uri.fromFile(file),
-                        categoryFor(name)
-                    )
-                }
+            roots.forEach { root ->
+                scanMp4Directory(root, root, found)
             }
             return found
         }
 
-        val pathColumn = MediaStore.MediaColumns.RELATIVE_PATH
-        val placeholders = localDownloadNames.joinToString(",") { "?" }
-        val selection = "${MediaStore.Video.Media.DISPLAY_NAME} IN ($placeholders) AND $pathColumn = ?"
-        val selectionArgs = localDownloadNames.toTypedArray() + "${downloads.name}/"
         context.contentResolver.query(
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
             arrayOf(
                 MediaStore.Video.Media._ID,
                 MediaStore.Video.Media.DISPLAY_NAME,
-                pathColumn
+                MediaStore.MediaColumns.RELATIVE_PATH
             ),
-            selection,
-            selectionArgs,
+            null,
+            null,
             null
         )?.use { cursor ->
             val idIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             val nameIndex = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+            val pathIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.RELATIVE_PATH)
             while (cursor.moveToNext()) {
                 val name = cursor.getString(nameIndex) ?: continue
-                if (name !in localDownloadNames) continue
+                val relativePath = cursor.getString(pathIndex).orEmpty()
+                val normalizedPath = relativePath.lowercase()
+                if (!name.lowercase().endsWith(".mp4") ||
+                    !(normalizedPath.startsWith("download/") ||
+                        normalizedPath.startsWith("pictures/wallpapers/"))
+                ) continue
                 val uri = Uri.withAppendedPath(
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
                     cursor.getLong(idIndex).toString()
                 )
-                found[name] = WallpaperVideo(name.substringBeforeLast('.'), uri, categoryFor(name))
+                found[uri.toString()] =
+                    WallpaperVideo(
+                        name.substringBeforeLast('.'),
+                        uri,
+                        categoryFor("$relativePath$name"),
+                        name
+                    )
             }
         }
         return found
@@ -80,7 +85,6 @@ object WallpaperLibrary {
             "wallpapers"
         )
         scanDirectory(root, root, found)
-        if (found.isNotEmpty()) return found.values.sortedBy { it.title.lowercase() }
 
         val pathColumn = if (Build.VERSION.SDK_INT >= 29) {
             MediaStore.MediaColumns.RELATIVE_PATH
@@ -118,8 +122,30 @@ object WallpaperLibrary {
                 }
             }
         }
-        val selected = if (wallpaperFiles.isNotEmpty()) wallpaperFiles.values else found.values
-        return selected.sortedBy { it.title.lowercase() }
+        return (found.values + wallpaperFiles.values).distinctBy { it.uri }
+            .sortedBy { it.title.lowercase() }
+    }
+
+    private fun scanMp4Directory(
+        directory: File,
+        root: File,
+        destination: MutableMap<String, WallpaperVideo>
+    ) {
+        val children = directory.listFiles() ?: return
+        children.sortedBy { it.name.lowercase() }.forEach { child ->
+            if (child.isDirectory) {
+                scanMp4Directory(child, root, destination)
+            } else if (child.isFile && child.canRead() && child.name.lowercase().endsWith(".mp4")) {
+                val relative = child.relativeTo(root).invariantSeparatorsPath
+                val uri = Uri.fromFile(child)
+                destination[uri.toString()] = WallpaperVideo(
+                    child.nameWithoutExtension,
+                    uri,
+                    categoryFor(relative),
+                    child.name
+                )
+            }
+        }
     }
 
     private fun scanDirectory(
@@ -139,7 +165,8 @@ object WallpaperLibrary {
                     WallpaperVideo(
                         child.nameWithoutExtension,
                         Uri.fromFile(child),
-                        categoryFor(relative)
+                        categoryFor(relative),
+                        child.name
                     )
             }
         }
@@ -147,7 +174,9 @@ object WallpaperLibrary {
 
     private fun categoryFor(path: String): String {
         val name = path.substringAfterLast('/').substringAfterLast('\\')
-        categoryVideoNames.entries.firstOrNull { (_, fileName) -> name == fileName }?.let {
+        categoryVideoNames.entries.firstOrNull { (_, fileName) ->
+            name.lowercase() == fileName.lowercase()
+        }?.let {
             return it.key
         }
         return categories.drop(1).firstOrNull { category ->
