@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private var autoTimeRunnable: Runnable? = null
     private var greetingRunnable: Runnable? = null
     private var permissionRequestStarted = false
+    private var pendingDownloadWallpaperIndex: Int? = null
     private var activityResumed = false
     private var controlPanelOpen = false
     private var ambientMode = false
@@ -93,22 +94,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val pickImageLauncher =
-        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) {
-                persistUriPermission(uri)
-                WallpaperManagerHelper.saveStaticWallpaper(this, uri, profiles.activeId)
-                applyStaticWallpaper(uri)
-            }
-        }
-
     private val videoPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             permissionRequestStarted = false
-            if (results.values.any { it } || hasVideoPermission()) {
-                loadWallpaperFromPreferences()
+            if (hasVideoPermission()) {
+                val pendingIndex = pendingDownloadWallpaperIndex
+                pendingDownloadWallpaperIndex = null
+                when (pendingIndex) {
+                    null -> loadWallpaperFromPreferences()
+                    -1 -> selectNextDownloadWallpaper()
+                    else -> selectDownloadWallpaper(pendingIndex)
+                }
             } else {
+                pendingDownloadWallpaperIndex = null
                 showWallpaperFallback()
+                showToast("Video access is required to load Download wallpapers")
             }
         }
 
@@ -145,7 +145,10 @@ class MainActivity : AppCompatActivity() {
                     rvDock.adapter?.notifyDataSetChanged()
                 }
             },
-            { showWallpaperFallback() }
+            {
+                showWallpaperFallback()
+                showToast("Unable to play the selected wallpaper video")
+            }
         )
         shaderEngine.setAdjustments(PictureSettingsStore.load(this))
         myPageDrawer = MyPageGlassDrawer(findViewById(R.id.rootLayout), ::handleMyPageAction)
@@ -517,6 +520,28 @@ class MainActivity : AppCompatActivity() {
         addPictureSlider("Blur", settings.blur, 0, 40)
 
         val category = selectedWallpaperCategory()
+        controlPanelContent.addView(TextView(this).apply {
+            text = "WALLPAPER"
+            textSize = 12f
+            letterSpacing = 0.08f
+            setTextColor(0xD9FFFFFF.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), dp(8), dp(6), dp(2))
+        })
+        val wallpaperRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        (0..2).forEach { index ->
+            val selectedIndex = WallpaperManagerHelper.downloadWallpaperIndex(this, profiles.activeId)
+            val button = panelButton(
+                "Wallpaper ${index + 1}",
+                active = selectedIndex == index,
+                minHeight = 50
+            ) { selectDownloadWallpaper(index) }
+            wallpaperRow.addView(button, LinearLayout.LayoutParams(0, dp(50), 1f).apply {
+                setMargins(dp(3), dp(2), dp(3), dp(4))
+            })
+        }
+        controlPanelContent.addView(wallpaperRow)
+        addPanelButton("Next Wallpaper") { selectNextDownloadWallpaper() }
         addPanelButton("Wallpaper Category\n$category") { showWallpaperCategories() }
         addPanelButton("Wallpaper Source\n${wallpaperModeLabel()}") { toggleWallpaperMode() }
         addPanelButton("Ambient Timer\n${ambientTimeoutLabel()}") { showAmbientTimeoutOptions() }
@@ -603,6 +628,7 @@ class MainActivity : AppCompatActivity() {
         minHeight: Int = 58,
         action: () -> Unit
     ): TextView = TextView(this).apply {
+        tag = label
         text = label
         gravity = Gravity.CENTER
         textAlignment = View.TEXT_ALIGNMENT_CENTER
@@ -680,7 +706,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshControlCenter() {
-        if (controlPanelOpen) buildControlCenter()
+        if (!controlPanelOpen) return
+        val focusedTag = currentFocus?.tag as? String
+        buildControlCenter()
+        if (focusedTag != null) {
+            findPanelButton(controlPanelContent, focusedTag)?.requestFocus()
+        }
+    }
+
+    private fun findPanelButton(parent: ViewGroup, tag: String): View? {
+        for (index in 0 until parent.childCount) {
+            val child = parent.getChildAt(index)
+            if (child.tag == tag) return child
+            if (child is ViewGroup) findPanelButton(child, tag)?.let { return it }
+        }
+        return null
     }
 
     private fun showLauncherPreferences() {
@@ -724,7 +764,7 @@ class MainActivity : AppCompatActivity() {
     private fun showWallpaperSwitcher() {
         val videos = discoverVideoPlaylist()
         if (videos.isEmpty()) {
-            showToast("No readable wallpapers found in Pictures/wallpapers")
+            showToast("No readable wallpapers found")
             requestVideoPermissionIfNeeded()
             return
         }
@@ -735,7 +775,6 @@ class MainActivity : AppCompatActivity() {
             }
             .setNeutralButton("Categories") { _, _ -> showWallpaperCategories() }
             .setNegativeButton("Animated Aurora") { _, _ -> selectAnimatedWallpaper() }
-            .setPositiveButton("Static Image") { _, _ -> launchImagePicker() }
             .show()
     }
 
@@ -773,6 +812,48 @@ class MainActivity : AppCompatActivity() {
     private fun selectVideoWallpaper(uri: Uri, title: String? = null) {
         WallpaperManagerHelper.saveLiveWallpaper(this, uri, profiles.activeId)
         loadVideo(uri, title?.let { "Wallpaper: $it" })
+        refreshControlCenter()
+    }
+
+    private fun selectDownloadWallpaper(index: Int) {
+        if (!hasVideoPermission()) {
+            pendingDownloadWallpaperIndex = index
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val wallpaper = WallpaperLibrary.downloadWallpaper(index)
+        if (wallpaper == null) {
+            val expectedName = "aurora_bg_${index + 1}.mp4"
+            val missing = if (index == 0) "$expectedName (or aurora_bg.mp4)" else expectedName
+            showToast("Missing $missing in Download/")
+            return
+        }
+        WallpaperManagerHelper.saveDownloadWallpaper(
+            this,
+            wallpaper.uri,
+            index,
+            profiles.activeId
+        )
+        loadVideo(wallpaper.uri, "Wallpaper ${index + 1} selected")
+        refreshControlCenter()
+    }
+
+    private fun selectNextDownloadWallpaper() {
+        if (!hasVideoPermission()) {
+            pendingDownloadWallpaperIndex = -1
+            requestVideoPermissionIfNeeded()
+            return
+        }
+        val currentIndex = WallpaperManagerHelper.downloadWallpaperIndex(this, profiles.activeId)
+        val startIndex = if (currentIndex in 0..2) currentIndex else -1
+        for (offset in 1..3) {
+            val index = (startIndex + offset) % 3
+            if (WallpaperLibrary.downloadWallpaper(index) != null) {
+                selectDownloadWallpaper(index)
+                return
+            }
+        }
+        showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, or aurora_bg_3.mp4 found in Download/")
     }
 
     private fun selectAnimatedWallpaper() {
@@ -810,6 +891,24 @@ class MainActivity : AppCompatActivity() {
                 if (!hasVideoPermission()) {
                     showWallpaperFallback()
                     requestVideoPermissionIfNeeded()
+                    return
+                }
+                val selectedIndex =
+                    WallpaperManagerHelper.downloadWallpaperIndex(this, profiles.activeId)
+                if (selectedIndex in 0..2) {
+                    val selectedDownload = WallpaperLibrary.downloadWallpaper(selectedIndex)
+                    if (selectedDownload != null) {
+                        loadVideo(selectedDownload.uri)
+                    } else {
+                        showWallpaperFallback()
+                        val expectedName = "aurora_bg_${selectedIndex + 1}.mp4"
+                        val missing = if (selectedIndex == 0) {
+                            "$expectedName (or aurora_bg.mp4)"
+                        } else {
+                            expectedName
+                        }
+                        showToast("Missing $missing in Download/")
+                    }
                     return
                 }
                 val playlist = discoverVideoPlaylist()
@@ -860,10 +959,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hasVideoPermission(): Boolean {
-        if (Build.VERSION.SDK_INT >= 34 &&
-            checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
-            PackageManager.PERMISSION_GRANTED
-        ) return true
         val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO
         else Manifest.permission.READ_EXTERNAL_STORAGE
         return checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
@@ -881,16 +976,6 @@ class MainActivity : AppCompatActivity() {
             else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
         videoPermissionLauncher.launch(permissions)
-    }
-
-    private fun launchImagePicker() {
-        try {
-            pickImageLauncher.launch(arrayOf("image/*"))
-        } catch (_: ActivityNotFoundException) {
-            showToast("Image picker is unavailable")
-        } catch (_: SecurityException) {
-            showToast("Image picker access is restricted")
-        }
     }
 
     private fun showAmbientTimeoutOptions() {
@@ -1119,14 +1204,6 @@ class MainActivity : AppCompatActivity() {
             refreshControlCenter()
         } catch (_: SecurityException) {
             showToast("Do Not Disturb access is restricted")
-        }
-    }
-
-    private fun persistUriPermission(uri: Uri) {
-        try {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        } catch (_: SecurityException) {
-            showToast("Wallpaper access could not be saved")
         }
     }
 

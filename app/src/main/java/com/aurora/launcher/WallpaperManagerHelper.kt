@@ -8,6 +8,7 @@ object WallpaperManagerHelper {
     private const val KEY_MODE = "wallpaper_mode"
     private const val KEY_URI = "wallpaper_uri"
     private const val KEY_STATIC_URI = "static_wallpaper_uri"
+    private const val KEY_DOWNLOAD_INDEX = "download_wallpaper_index"
 
     const val MODE_VIDEO = "video"
     const val MODE_ANIMATED = "animated"
@@ -36,8 +37,21 @@ object WallpaperManagerHelper {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(key(KEY_MODE, profileId), MODE_VIDEO)
             .putString(key(KEY_URI, profileId), uri.toString())
+            .remove(key(KEY_DOWNLOAD_INDEX, profileId))
             .apply()
     }
+
+    fun saveDownloadWallpaper(context: Context, uri: Uri, index: Int, profileId: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(key(KEY_MODE, profileId), MODE_VIDEO)
+            .putString(key(KEY_URI, profileId), uri.toString())
+            .putInt(key(KEY_DOWNLOAD_INDEX, profileId), index)
+            .apply()
+    }
+
+    fun downloadWallpaperIndex(context: Context, profileId: String): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(key(KEY_DOWNLOAD_INDEX, profileId), -1)
 
     fun staticWallpaperUri(context: Context, profileId: String): Uri? {
         val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
