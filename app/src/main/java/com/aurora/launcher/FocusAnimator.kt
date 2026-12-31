@@ -1,7 +1,7 @@
 package com.aurora.launcher
 
 import android.view.View
-import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.TextView
 
 fun View.applyTvOSFocus(hasFocus: Boolean, scaleAmount: Float = 1.12f) {
@@ -9,17 +9,17 @@ fun View.applyTvOSFocus(hasFocus: Boolean, scaleAmount: Float = 1.12f) {
     val density = resources.displayMetrics.density
     cameraDistance = 8_000 * density
     val elevation = if (hasFocus) 18f * density else 0f
-    val alpha = if (hasFocus) 1.0f else 0.86f
 
     animate()
         .scaleX(scale)
         .scaleY(scale)
         .rotationX(0f)
         .rotationY(0f)
+        .translationY(if (hasFocus) -4f * density else 0f)
         .translationZ(elevation)
-        .alpha(alpha)
-        .setDuration(if (hasFocus) 180 else 150)
-        .setInterpolator(OvershootInterpolator(1.1f))
+        .alpha(1f)
+        .setDuration(if (hasFocus) 200 else 180)
+        .setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
         .start()
 }
 

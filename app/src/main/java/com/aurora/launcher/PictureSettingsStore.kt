@@ -19,7 +19,7 @@ object PictureSettingsStore {
     private const val KEY_SHARPNESS = "sharpness"
     private const val KEY_BLUR = "blur"
 
-    val presets = listOf("Vivid 4K", "Deep Contrast", "Cinema", "Original")
+    val presets = listOf("Original", "Vivid 4K", "Deep Contrast", "Cinema")
 
     fun load(context: Context): PictureAdjustments {
         val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

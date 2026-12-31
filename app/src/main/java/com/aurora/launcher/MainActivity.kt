@@ -25,6 +25,7 @@ import android.view.SoundEffectConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -36,7 +37,7 @@ import android.widget.VideoView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
-import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import java.util.Calendar
 
@@ -63,9 +64,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlPanel: ScrollView
     private lateinit var controlPanelContent: LinearLayout
     private lateinit var tvFocusedApp: TextView
+    private lateinit var tvGreeting: TextView
     private lateinit var btnProfile: TextView
     private lateinit var rvDock: RecyclerView
-    private lateinit var gridApps: RecyclerView
     private lateinit var shaderEngine: LiveWallpaperShaderEngine
     private lateinit var myPageDrawer: MyPageGlassDrawer
     private lateinit var quickOverlay: FloatingQuickOverlay
@@ -74,6 +75,7 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var ambientRunnable: Runnable? = null
     private var autoTimeRunnable: Runnable? = null
+    private var greetingRunnable: Runnable? = null
     private var permissionRequestStarted = false
     private var activityResumed = false
     private var controlPanelOpen = false
@@ -126,9 +128,9 @@ class MainActivity : AppCompatActivity() {
         controlPanel = findViewById(R.id.controlPanel)
         controlPanelContent = findViewById(R.id.controlPanelContent)
         tvFocusedApp = findViewById(R.id.tvFocusedApp)
+        tvGreeting = findViewById(R.id.tvGreeting)
         btnProfile = findViewById(R.id.btnProfile)
         rvDock = findViewById(R.id.rvDock)
-        gridApps = findViewById(R.id.gridApps)
 
         bgShader.setZOrderMediaOverlay(true)
         shaderEngine = LiveWallpaperShaderEngine(
@@ -150,6 +152,7 @@ class MainActivity : AppCompatActivity() {
         quickOverlay = FloatingQuickOverlay(findViewById(R.id.rootLayout), ::handleQuickAction)
 
         profiles = LauncherProfiles(this)
+        updateGreeting()
         getSharedPreferences(APP_PREFS, MODE_PRIVATE).edit()
             .remove("pin_enabled")
             .remove("parent_pin")
@@ -165,14 +168,6 @@ class MainActivity : AppCompatActivity() {
         }
         controlScrim.setOnClickListener { closeControlPanel(restoreDockFocus = true) }
         controlPanel.setOnClickListener { }
-        gridApps.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
-            ) {
-                myPageDrawer.show()
-                true
-            } else false
-        }
         registerScreenReceiver()
         rvDock.requestFocus()
     }
@@ -184,7 +179,9 @@ class MainActivity : AppCompatActivity() {
         shaderEngine.resume()
         wakeFromAmbient()
         resetIdleTimer()
+        resetTileAnimations()
         loadWallpaperFromPreferences()
+        scheduleGreetingUpdate()
         scheduleAutoTimeMode()
     }
 
@@ -192,6 +189,7 @@ class MainActivity : AppCompatActivity() {
         activityResumed = false
         cancelIdleTimer()
         autoTimeRunnable?.let(handler::removeCallbacks)
+        greetingRunnable?.let(handler::removeCallbacks)
         shaderEngine.pause()
         super.onPause()
     }
@@ -199,6 +197,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         cancelIdleTimer()
         autoTimeRunnable?.let(handler::removeCallbacks)
+        greetingRunnable?.let(handler::removeCallbacks)
         if (screenReceiverRegistered) unregisterReceiver(screenOnReceiver)
         shaderEngine.release()
         super.onDestroy()
@@ -241,7 +240,7 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
             if (event.repeatCount == 0 && event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
-                gridApps.hasFocus()
+                isLastAppRowFocused()
             ) {
                 myPageDrawer.show()
                 return true
@@ -283,8 +282,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupAppRows() {
-        rvDock.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
-        gridApps.layoutManager = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        rvDock.layoutManager = GridLayoutManager(this, 5)
         refreshAppRows()
     }
 
@@ -312,8 +310,7 @@ class MainActivity : AppCompatActivity() {
         val visible = allApps.filter { it.activityInfo.packageName !in hidden }
         val dockApps = visible.filter { it.activityInfo.packageName in pinned }
         val otherApps = visible.filterNot { it.activityInfo.packageName in pinned }
-        rvDock.adapter = createAppAdapter(dockApps, true)
-        gridApps.adapter = createAppAdapter(otherApps)
+        rvDock.adapter = createAppAdapter(dockApps + otherApps, true)
     }
 
     private fun sortApps(apps: List<ResolveInfo>): List<ResolveInfo> {
@@ -340,30 +337,38 @@ class MainActivity : AppCompatActivity() {
 
     private fun launchApp(info: ResolveInfo, tile: View) {
         tile.animate().cancel()
-        tile.animate().scaleX(1.12f).scaleY(1.12f).alpha(0f).setDuration(180L)
+        tile.animate().translationY(0f).scaleX(0.96f).scaleY(0.96f)
+            .setDuration(80L).setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
             .withEndAction {
-                tile.alpha = 1f
-                tile.scaleX = 1f
-                tile.scaleY = 1f
-                val packageName = info.activityInfo.packageName
-                val intent = Intent(Intent.ACTION_MAIN).apply {
-                    setClassName(packageName, info.activityInfo.name)
-                    addCategory(Intent.CATEGORY_LAUNCHER)
-                }
-                try {
-                    startActivity(intent)
-                    val history = appPreferences().getString(KEY_RECENT_APPS, "")
-                        .orEmpty().split("|").filter(String::isNotBlank).toMutableList()
-                    history.remove(packageName)
-                    history.add(0, packageName)
-                    appPreferences().edit()
-                        .putString(KEY_RECENT_APPS, history.take(8).joinToString("|"))
-                        .apply()
-                } catch (_: ActivityNotFoundException) {
-                    showToast("Unable to open ${info.loadLabel(packageManager)}")
-                } catch (_: SecurityException) {
-                    showToast("Unable to open ${info.loadLabel(packageManager)}")
-                }
+                tile.animate().translationY(-dp(11).toFloat()).scaleX(1.08f).scaleY(1.08f)
+                    .translationZ(dp(20).toFloat())
+                    .setDuration(165L).setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
+                    .withEndAction {
+                        val packageName = info.activityInfo.packageName
+                        val intent = Intent(Intent.ACTION_MAIN).apply {
+                            setClassName(packageName, info.activityInfo.name)
+                            addCategory(Intent.CATEGORY_LAUNCHER)
+                        }
+                        var launchStarted = false
+                        try {
+                            startActivity(intent)
+                            launchStarted = true
+                            @Suppress("DEPRECATION")
+                            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
+                            val history = appPreferences().getString(KEY_RECENT_APPS, "")
+                                .orEmpty().split("|").filter(String::isNotBlank).toMutableList()
+                            history.remove(packageName)
+                            history.add(0, packageName)
+                            appPreferences().edit()
+                                .putString(KEY_RECENT_APPS, history.take(8).joinToString("|"))
+                                .apply()
+                        } catch (_: ActivityNotFoundException) {
+                            showToast("Unable to open ${info.loadLabel(packageManager)}")
+                        } catch (_: SecurityException) {
+                            showToast("Unable to open ${info.loadLabel(packageManager)}")
+                        }
+                        if (!launchStarted && !isFinishing) resetTileAnimations()
+                    }.start()
             }.start()
     }
 
@@ -482,6 +487,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(6), dp(2), dp(6), dp(10))
         })
 
+        controlPanelContent.addView(TextView(this).apply {
+            text = "4K WALLPAPER CLARITY"
+            textSize = 12f
+            letterSpacing = 0.08f
+            setTextColor(0xD9FFFFFF.toInt())
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), dp(8), dp(6), dp(2))
+        })
         val currentPreset = PictureSettingsStore.preset(this)
         val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         PictureSettingsStore.presets.forEach { preset ->
@@ -649,7 +662,7 @@ class MainActivity : AppCompatActivity() {
         controlPanel.alpha = 0f
         controlScrim.animate().alpha(1f).setDuration(180L).start()
         controlPanel.animate().alpha(1f).setDuration(220L).start()
-        controlPanelContent.getChildAt(1)?.let { row ->
+        controlPanelContent.getChildAt(2)?.let { row ->
             (row as? ViewGroup)?.getChildAt(0)?.requestFocus()
         }
     }
@@ -688,6 +701,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun onProfileChanged(id: String) {
         btnProfile.text = profiles.name(id)
+        updateGreeting()
         refreshAppRows()
         loadWallpaperFromPreferences()
         refreshControlCenter()
@@ -880,8 +894,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showAmbientTimeoutOptions() {
-        val options = arrayOf("15 seconds", "1 minute", "5 minutes")
-        val values = longArrayOf(15_000L, 60_000L, 300_000L)
+        val options = arrayOf("Off", "5 min", "15 min")
+        val values = longArrayOf(0L, 300_000L, 900_000L)
         AlertDialog.Builder(this)
             .setTitle("Pure Wallpaper Idle Timer")
             .setItems(options) { _, selected ->
@@ -896,9 +910,9 @@ class MainActivity : AppCompatActivity() {
     private fun ambientTimeoutLabel(): String {
         val timeout = appPreferences().getLong(KEY_AMBIENT_TIMEOUT, 300_000L)
         return when (timeout) {
-            15_000L -> "15 seconds"
-            60_000L -> "1 minute"
-            else -> "5 minutes"
+            0L -> "Off"
+            900_000L -> "15 min"
+            else -> "5 min"
         }
     }
 
@@ -907,7 +921,8 @@ class MainActivity : AppCompatActivity() {
         cancelIdleTimer()
         if (!activityResumed || ambientMode) return
         val timeout = appPreferences().getLong(KEY_AMBIENT_TIMEOUT, 300_000L)
-            .takeIf { it in setOf(15_000L, 60_000L, 300_000L) } ?: 300_000L
+            .takeIf { it in setOf(0L, 300_000L, 900_000L) } ?: 300_000L
+        if (timeout == 0L) return
         ambientRunnable = Runnable { startAmbientMode() }
         val remaining = (timeout - (System.currentTimeMillis() - lastInteractionAtMillis))
             .coerceAtLeast(0L)
@@ -944,6 +959,46 @@ class MainActivity : AppCompatActivity() {
         uiOverlay.animate().cancel()
         uiOverlay.visibility = View.VISIBLE
         if (uiOverlay.alpha < 1f) uiOverlay.animate().alpha(1f).setDuration(380L).start()
+    }
+
+    private fun resetTileAnimations() {
+        if (!::rvDock.isInitialized) return
+        for (index in 0 until rvDock.childCount) {
+            val tile = rvDock.getChildAt(index)
+            tile.animate().cancel()
+            tile.applyTvOSFocus(tile.hasFocus(), 1.05f)
+        }
+    }
+
+    private fun isLastAppRowFocused(): Boolean {
+        val itemCount = rvDock.adapter?.itemCount ?: return false
+        val focusedItem = currentFocus?.let(rvDock::findContainingViewHolder)
+            ?.bindingAdapterPosition ?: return false
+        return focusedItem != RecyclerView.NO_POSITION &&
+            itemCount > 0 && focusedItem / 5 == (itemCount - 1) / 5
+    }
+
+    private fun updateGreeting() {
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        tvGreeting.text = when (hour) {
+            in 5..11 -> "Good Morning"
+            in 12..16 -> "Good Afternoon"
+            in 17..20 -> "Good Evening"
+            else -> profiles.name().takeIf { it.isNotBlank() }
+                ?.let { "Good Night, $it" } ?: "Good Night"
+        }
+    }
+
+    private fun scheduleGreetingUpdate() {
+        greetingRunnable?.let(handler::removeCallbacks)
+        val now = Calendar.getInstance()
+        val untilMinute = 60_000L - now.get(Calendar.SECOND) * 1_000L -
+            now.get(Calendar.MILLISECOND)
+        greetingRunnable = Runnable {
+            updateGreeting()
+            scheduleGreetingUpdate()
+        }
+        handler.postDelayed(greetingRunnable!!, untilMinute)
     }
 
     private fun scheduleAutoTimeMode() {
