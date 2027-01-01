@@ -46,9 +46,23 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Rust build artifacts and cargo-ndk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust-core/target
+          key: ${{ runner.os }}-cargo-ndk-4.1.2-${{ hashFiles('rust-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ndk-4.1.2-
+
       - name: Install cargo-ndk and build native core
         run: |
-          cargo install cargo-ndk --locked
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --version 4.1.2 --locked
+          fi
           cd rust-core
           cargo ndk -t arm64-v8a -t armeabi-v7a \
             -o ../app/src/main/jniLibs build --release --locked
