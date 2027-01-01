@@ -6,6 +6,7 @@ import android.graphics.drawable.LayerDrawable
 import android.view.View
 import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
+import android.widget.TextView
 import java.util.WeakHashMap
 
 object AppTileAnimator {
