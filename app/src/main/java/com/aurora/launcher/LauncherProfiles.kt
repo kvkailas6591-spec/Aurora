@@ -20,7 +20,7 @@ class LauncherProfiles(private val context: Context) {
     }
 
     private val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-    var activeId: String
+    @Volatile var activeId: String
         private set
 
     init {

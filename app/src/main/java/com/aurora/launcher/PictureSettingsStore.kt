@@ -39,12 +39,7 @@ object PictureSettingsStore {
     }
 
     fun applyPreset(context: Context, preset: String): PictureAdjustments {
-        val adjustments = when (preset) {
-            "Vivid 4K" -> PictureAdjustments(1.03f, 1.12f, 1.24f, 0.42f, 0f)
-            "Deep Contrast" -> PictureAdjustments(1f, 1.28f, 1.08f, 0.25f, 0f)
-            "Cinema" -> PictureAdjustments(0.98f, 0.96f, 0.91f, 0.08f, 0.08f)
-            else -> PictureAdjustments()
-        }
+        val adjustments = adjustmentsForPreset(preset)
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_PRESET, preset)
             .putFloat(KEY_BRIGHTNESS, adjustments.brightness)
@@ -55,6 +50,14 @@ object PictureSettingsStore {
             .apply()
         return adjustments
     }
+
+    fun adjustmentsForPreset(preset: String): PictureAdjustments =
+        when (preset) {
+            "Vivid 4K" -> PictureAdjustments(1.03f, 1.12f, 1.24f, 0.42f, 0f)
+            "Deep Contrast" -> PictureAdjustments(1f, 1.28f, 1.08f, 0.25f, 0f)
+            "Cinema" -> PictureAdjustments(0.98f, 0.96f, 0.91f, 0.08f, 0.08f)
+            else -> PictureAdjustments()
+        }
 
     fun preset(context: Context): String =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
