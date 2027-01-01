@@ -1,5 +1,5 @@
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jfloat, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -7,6 +7,186 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Once;
+
+static FOREGROUND: AtomicBool = AtomicBool::new(false);
+static MEMORY_TRIM_COUNT: AtomicU32 = AtomicU32::new(0);
+static LOGGER: Once = Once::new();
+const LAUNCHER_PACKAGE: &str = "com.aurora.launcher";
+
+fn init_logger() {
+    LOGGER.call_once(|| {
+        android_logger::init_once(android_logger::Config::default().with_tag("AuroraCore"));
+    });
+}
+
+fn optional_string(env: &mut JNIEnv, value: JString) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    env.get_string(&value).ok().map(Into::into)
+}
+
+fn should_launch_on_boot(is_unlocked: bool, is_foreground: bool) -> bool {
+    if !is_unlocked {
+        log::info!("Skipping boot launch: credential-protected storage is locked");
+        return false;
+    }
+    if is_foreground {
+        log::info!("Skipping boot launch: Aurora is already foreground");
+        return false;
+    }
+    true
+}
+
+fn evaluate_home_app(resolved_package: Option<&str>) -> bool {
+    if resolved_package == Some(LAUNCHER_PACKAGE) {
+        return false;
+    }
+
+    log::info!(
+        "Set Aurora as default Home with: adb shell cmd role add-role-holder android.app.role.HOME com.aurora.launcher"
+    );
+    log::info!(
+        "Set Aurora as default Home with: adb shell cmd package set-home-activity com.aurora.launcher/.MainActivity"
+    );
+    true
+}
+
+fn fallback_preload_score(launch_count: i32, recency_hours: i32, is_pinned: bool) -> f32 {
+    let frequency_score = launch_count.clamp(0, 30) * 2;
+    let recency_score = 40 - recency_hours.clamp(0, 40);
+    (frequency_score + recency_score + if is_pinned { 20 } else { 0 }).min(100) as f32
+}
+
+#[cfg(feature = "blood_experimental")]
+/// Link-safe Rust placeholder until the optional Blood implementation is available.
+pub fn aurora_compute_preload_score(launch_count: i32, recency_hours: i32, is_pinned: bool) -> f32 {
+    fallback_preload_score(launch_count, recency_hours, is_pinned)
+}
+
+fn compute_preload_score(launch_count: i32, recency_hours: i32, is_pinned: bool) -> f32 {
+    #[cfg(feature = "blood_experimental")]
+    {
+        aurora_compute_preload_score(launch_count, recency_hours, is_pinned)
+    }
+    #[cfg(not(feature = "blood_experimental"))]
+    {
+        fallback_preload_score(launch_count, recency_hours, is_pinned)
+    }
+}
+
+fn track_memory_trim(level: i32) -> u32 {
+    let previous = MEMORY_TRIM_COUNT
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            Some(count.saturating_add(1))
+        })
+        .unwrap_or_else(|count| count);
+    let count = previous.saturating_add(1);
+    if level >= 10 {
+        log::info!(
+            "Memory trim level {level} signals cache cleanup for low-RAM TV hardware (trim #{count})"
+        );
+    }
+    count
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeInit(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    init_logger();
+    log::info!("Aurora native bridge initialized");
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeSetForeground(
+    _env: JNIEnv,
+    _class: JClass,
+    foreground: jboolean,
+) {
+    FOREGROUND.store(foreground == JNI_TRUE, Ordering::Release);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeIsForeground(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    if FOREGROUND.load(Ordering::Acquire) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeShouldLaunchOnBoot(
+    _env: JNIEnv,
+    _class: JClass,
+    is_unlocked: jboolean,
+) -> jboolean {
+    init_logger();
+    if should_launch_on_boot(is_unlocked == JNI_TRUE, FOREGROUND.load(Ordering::Acquire)) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeLogBackgroundLaunchError(
+    mut env: JNIEnv,
+    _class: JClass,
+    message: JString,
+) {
+    init_logger();
+    let message = optional_string(&mut env, message)
+        .filter(|message| !message.trim().is_empty())
+        .unwrap_or_else(|| "Android blocked the background activity launch".to_owned());
+    log::warn!(
+        "{message}. Setting Aurora as the default HOME app is the reliable boot-launch path."
+    );
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeEvaluateHomeApp(
+    mut env: JNIEnv,
+    _class: JClass,
+    resolved_package: JString,
+) -> jboolean {
+    init_logger();
+    let package = optional_string(&mut env, resolved_package);
+    if evaluate_home_app(package.as_deref()) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeOnMemoryTrim(
+    _env: JNIEnv,
+    _class: JClass,
+    level: jint,
+) {
+    init_logger();
+    track_memory_trim(level);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_aurora_launcher_RustBridge_nativeGetPreloadScore(
+    _env: JNIEnv,
+    _class: JClass,
+    launch_count: jint,
+    recency_hours: jint,
+    is_pinned: jboolean,
+) -> jfloat {
+    init_logger();
+    compute_preload_score(launch_count, recency_hours, is_pinned == JNI_TRUE)
+}
 
 #[derive(Default, Deserialize, Serialize)]
 struct PackageLists {
@@ -246,5 +426,36 @@ mod tests {
         assert!(save_package_lists(&path, "not-json", "[]").is_err());
 
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn boot_launch_requires_unlocked_storage_and_a_background_launcher() {
+        assert!(!should_launch_on_boot(false, false));
+        assert!(!should_launch_on_boot(true, true));
+        assert!(should_launch_on_boot(true, false));
+    }
+
+    #[test]
+    fn home_evaluation_only_accepts_aurora_as_the_default() {
+        assert!(!evaluate_home_app(Some(LAUNCHER_PACKAGE)));
+        assert!(evaluate_home_app(Some("com.android.tv.launcher")));
+        assert!(evaluate_home_app(None));
+    }
+
+    #[test]
+    fn preload_score_is_bounded_and_rewards_recent_pinned_apps() {
+        assert_eq!(fallback_preload_score(0, 0, false), 40.0);
+        assert_eq!(fallback_preload_score(10, 10, true), 70.0);
+        assert_eq!(fallback_preload_score(i32::MAX, i32::MIN, true), 100.0);
+        assert_eq!(fallback_preload_score(i32::MIN, i32::MAX, false), 0.0);
+    }
+
+    #[cfg(feature = "blood_experimental")]
+    #[test]
+    fn experimental_preload_stub_uses_the_safe_local_calculation() {
+        assert_eq!(
+            aurora_compute_preload_score(10, 10, true),
+            fallback_preload_score(10, 10, true)
+        );
     }
 }

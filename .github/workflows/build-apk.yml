@@ -24,7 +24,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
@@ -46,11 +46,31 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Cache Rust build artifacts and cargo-ndk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/cargo-ndk
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust-core/target
+          key: ${{ runner.os }}-cargo-ndk-4.1.2-${{ hashFiles('rust-core/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ndk-4.1.2-
+
       - name: Install cargo-ndk and build native core
         run: |
-          cargo install cargo-ndk --locked
-          cargo ndk -t arm64-v8a -t armeabi-v7a \
-            -o app/src/main/jniLibs build --release --locked --manifest-path rust-core/Cargo.toml
+          if ! command -v cargo-ndk >/dev/null 2>&1; then
+            cargo install cargo-ndk --version 4.1.2 --locked
+          fi
+          test -f rust-core/Cargo.toml
+          cargo metadata --locked --manifest-path rust-core/Cargo.toml --format-version 1 --no-deps >/dev/null
+          cd rust-core
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+            -o ../app/src/main/jniLibs build --release --locked
+          test -s ../app/src/main/jniLibs/arm64-v8a/libaurora_core.so
+          test -s ../app/src/main/jniLibs/armeabi-v7a/libaurora_core.so
+          test -s ../app/src/main/jniLibs/x86_64/libaurora_core.so
 
       - name: Build debug APK
         run: ./gradlew assembleDebug

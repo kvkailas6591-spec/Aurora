@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.AlertDialog
 import android.app.ActivityOptions
 import android.app.NotificationManager
+import android.app.role.RoleManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -125,6 +126,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        RustBridge.init()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         setContentView(R.layout.activity_main)
         hideSystemBars()
@@ -192,10 +194,14 @@ class MainActivity : AppCompatActivity() {
         controlPanel.setOnClickListener { }
         registerScreenReceiver()
         rvDock.requestFocus()
+        window.decorView.post {
+            if (!isFinishing && !isDestroyed) promptForDefaultHomeIfNeeded()
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        RustBridge.setForeground(true)
         activityResumed = true
         hideSystemBars()
         wakeFromAmbient()
@@ -208,6 +214,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        RustBridge.setForeground(false)
         activityResumed = false
         cancelIdleTimer()
         autoTimeRunnable?.let(handler::removeCallbacks)
@@ -221,6 +228,34 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
     }
 
+    private fun promptForDefaultHomeIfNeeded() {
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val currentHome = packageManager.resolveActivity(
+            homeIntent,
+            PackageManager.MATCH_DEFAULT_ONLY
+        )?.activityInfo?.packageName
+        if (!RustBridge.evaluateHomeApp(currentHome)) return
+
+        try {
+            if (PlatformCompat.supportsHomeRole()) {
+                val roleManager = getSystemService(RoleManager::class.java)
+                if (roleManager?.isRoleAvailable(RoleManager.ROLE_HOME) == true) {
+                    if (!roleManager.isRoleHeld(RoleManager.ROLE_HOME)) {
+                        startActivity(roleManager.createRequestRoleIntent(RoleManager.ROLE_HOME))
+                    }
+                    return
+                }
+            }
+            startActivity(Intent.createChooser(homeIntent, "Choose Aurora as your Home app"))
+        } catch (exception: ActivityNotFoundException) {
+            android.util.Log.w("AuroraHome", "Android TV has no available Home chooser", exception)
+        } catch (exception: SecurityException) {
+            android.util.Log.w("AuroraHome", "Android TV blocked the Home chooser", exception)
+        } catch (exception: IllegalStateException) {
+            android.util.Log.w("AuroraHome", "Android TV cannot show the Home chooser now", exception)
+        }
+    }
+
     override fun onDestroy() {
         cancelIdleTimer()
         autoTimeRunnable?.let(handler::removeCallbacks)
@@ -232,8 +267,10 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        RustBridge.onMemoryTrim(level)
         if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
             presentationCache.clear()
         }
@@ -300,7 +337,7 @@ class MainActivity : AppCompatActivity() {
         resetIdleTimer()
     }
 
-    @Suppress("DEPRECATION")
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
         when {
             quickOverlay.isOpen() || myPageDrawer.isOpen() -> {
