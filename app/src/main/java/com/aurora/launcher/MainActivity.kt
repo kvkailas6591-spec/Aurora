@@ -2,6 +2,7 @@ package com.aurora.launcher
 
 import android.Manifest
 import android.app.AlertDialog
+import android.app.ActivityOptions
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
@@ -17,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Environment
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
@@ -25,7 +27,6 @@ import android.view.SoundEffectConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.view.animation.PathInterpolator
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -40,6 +41,9 @@ import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import java.util.Calendar
+import java.io.File
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -73,6 +77,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var profiles: LauncherProfiles
 
     private val handler = Handler(Looper.getMainLooper())
+    private val appExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val presentationCache = AppPresentationCache()
     private var ambientRunnable: Runnable? = null
     private var autoTimeRunnable: Runnable? = null
     private var greetingRunnable: Runnable? = null
@@ -82,6 +88,19 @@ class MainActivity : AppCompatActivity() {
     private var ambientMode = false
     private var screenReceiverRegistered = false
     private var allApps: List<ResolveInfo> = emptyList()
+    @Volatile private var nativeCoreHealth = "aurora_core/unavailable"
+    @Volatile private var nativeWallpaperIndex: Set<String> = emptySet()
+    @Volatile private var ambientTimeoutMillis = 300_000L
+    @Volatile private var pictureAdjustments = PictureAdjustments()
+    @Volatile private var selectedPicturePreset = "Original"
+    @Volatile private var autoTimeEnabled = false
+
+    private data class WallpaperLoadPlan(
+        val uri: Uri? = null,
+        val message: String? = null,
+        val requestPermission: Boolean = false,
+        val static: Boolean = false
+    )
     private var lastInteractionAtMillis = 0L
 
     private val screenOnReceiver = object : BroadcastReceiver() {
@@ -142,11 +161,19 @@ class MainActivity : AppCompatActivity() {
                 showToast("Unable to play the selected wallpaper")
             }
         )
-        shaderEngine.setAdjustments(PictureSettingsStore.load(this))
+        appExecutor.execute {
+            val adjustments = PictureSettingsStore.load(this)
+            pictureAdjustments = adjustments
+            selectedPicturePreset = PictureSettingsStore.preset(this)
+            handler.post {
+                if (!isFinishing && !isDestroyed) shaderEngine.setAdjustments(adjustments)
+            }
+        }
         myPageDrawer = MyPageGlassDrawer(findViewById(R.id.rootLayout), ::handleMyPageAction)
         quickOverlay = FloatingQuickOverlay(findViewById(R.id.rootLayout), ::handleQuickAction)
 
         profiles = LauncherProfiles(this)
+        initializeNativeCore()
         updateGreeting()
         getSharedPreferences(APP_PREFS, MODE_PRIVATE).edit()
             .remove("pin_enabled")
@@ -173,7 +200,7 @@ class MainActivity : AppCompatActivity() {
         hideSystemBars()
         wakeFromAmbient()
         resetIdleTimer()
-        resetTileAnimations()
+        settleTileGrid()
         loadWallpaperFromPreferences()
         shaderEngine.resume()
         scheduleGreetingUpdate()
@@ -185,6 +212,11 @@ class MainActivity : AppCompatActivity() {
         cancelIdleTimer()
         autoTimeRunnable?.let(handler::removeCallbacks)
         greetingRunnable?.let(handler::removeCallbacks)
+        if (::rvDock.isInitialized) {
+            for (index in 0 until rvDock.childCount) {
+                AppTileAnimator.cancel(rvDock.getChildAt(index))
+            }
+        }
         shaderEngine.pause()
         super.onPause()
     }
@@ -195,7 +227,16 @@ class MainActivity : AppCompatActivity() {
         greetingRunnable?.let(handler::removeCallbacks)
         if (screenReceiverRegistered) unregisterReceiver(screenOnReceiver)
         shaderEngine.release()
+        presentationCache.clear()
+        appExecutor.shutdown()
         super.onDestroy()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            presentationCache.clear()
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -281,6 +322,41 @@ class MainActivity : AppCompatActivity() {
         refreshAppRows()
     }
 
+    private fun initializeNativeCore() {
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        appExecutor.execute {
+            nativeCoreHealth = RustCore.health()
+            nativeWallpaperIndex = RustCore.scanWallpapers(downloads).map { File(it).name }.toSet()
+            val preferences = getSharedPreferences(APP_PREFS, MODE_PRIVATE)
+            ambientTimeoutMillis = preferences.getLong(KEY_AMBIENT_TIMEOUT, 300_000L)
+                .takeIf { it in setOf(0L, 300_000L, 900_000L) } ?: 300_000L
+            autoTimeEnabled = AutoTimeMode.isEnabled(this)
+            val saved = RustCore.loadPackageLists(File(filesDir, "app-package-lists.json"))
+            if (!preferences.contains(KEY_PINNED_APPS) && saved.pinned.isNotEmpty()) {
+                preferences.edit().putStringSet(KEY_PINNED_APPS, saved.pinned.toSet()).apply()
+            }
+            if (!preferences.contains(KEY_HIDDEN_APPS) && saved.hidden.isNotEmpty()) {
+                preferences.edit().putStringSet(KEY_HIDDEN_APPS, saved.hidden.toSet()).apply()
+            }
+            val profilePreferences = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
+            val pinned = profilePreferences.getStringSet(profiles.pinnedKey(), null)
+                ?: preferences.getStringSet(KEY_PINNED_APPS, emptySet()).orEmpty()
+            RustCore.savePackageLists(
+                File(filesDir, "app-package-lists.json"),
+                pinned,
+                preferences.getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
+            )
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (activityResumed) {
+                    resetIdleTimer()
+                    scheduleAutoTimeMode()
+                }
+                if (controlPanelOpen) buildControlCenter()
+            }
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun discoverApps(): List<ResolveInfo> {
         val apps = mutableListOf<ResolveInfo>()
@@ -296,16 +372,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshAppRows() {
-        allApps = sortApps(discoverApps())
-        val preferences = appPreferences()
-        val hidden = preferences.getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
-        val profilePreferences = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
-        val pinned = profilePreferences.getStringSet(profiles.pinnedKey(), null)
-            ?: preferences.getStringSet(KEY_PINNED_APPS, emptySet()).orEmpty()
-        val visible = allApps.filter { it.activityInfo.packageName !in hidden }
-        val dockApps = visible.filter { it.activityInfo.packageName in pinned }
-        val otherApps = visible.filterNot { it.activityInfo.packageName in pinned }
-        rvDock.adapter = createAppAdapter(dockApps + otherApps, true)
+        appExecutor.execute {
+            val apps = sortApps(discoverApps())
+            val preferences = appPreferences()
+            val hidden = preferences.getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
+            val profilePreferences = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
+            val pinned = profilePreferences.getStringSet(profiles.pinnedKey(), null)
+                ?: preferences.getStringSet(KEY_PINNED_APPS, emptySet()).orEmpty()
+            val visible = apps.filter { it.activityInfo.packageName !in hidden }
+            val dockApps = visible.filter { it.activityInfo.packageName in pinned }
+            val otherApps = visible.filterNot { it.activityInfo.packageName in pinned }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                allApps = apps
+                rvDock.adapter = createAppAdapter(dockApps + otherApps, true)
+            }
+        }
     }
 
     private fun sortApps(apps: List<ResolveInfo>): List<ResolveInfo> {
@@ -323,6 +405,8 @@ class MainActivity : AppCompatActivity() {
     private fun createAppAdapter(apps: List<ResolveInfo>, includeAddTile: Boolean = false) =
         AppAdapter(
             apps,
+            appExecutor,
+            presentationCache,
             { tvFocusedApp.smoothTitleChange(it) },
             ::launchApp,
             ::showAppsManager,
@@ -331,58 +415,58 @@ class MainActivity : AppCompatActivity() {
         )
 
     private fun launchApp(info: ResolveInfo, tile: View) {
-        tile.animate().cancel()
-        tile.animate().translationY(0f).scaleX(0.96f).scaleY(0.96f)
-            .setDuration(80L).setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
-            .withEndAction {
-                tile.animate().translationY(-dp(11).toFloat()).scaleX(1.08f).scaleY(1.08f)
-                    .translationZ(dp(20).toFloat())
-                    .setDuration(165L).setInterpolator(PathInterpolator(0.2f, 0f, 0f, 1f))
-                    .withEndAction {
-                        val packageName = info.activityInfo.packageName
-                        val intent = Intent(Intent.ACTION_MAIN).apply {
-                            setClassName(packageName, info.activityInfo.name)
-                            addCategory(Intent.CATEGORY_LAUNCHER)
-                        }
-                        var launchStarted = false
-                        try {
-                            startActivity(intent)
-                            launchStarted = true
-                            @Suppress("DEPRECATION")
-                            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-                            val history = appPreferences().getString(KEY_RECENT_APPS, "")
-                                .orEmpty().split("|").filter(String::isNotBlank).toMutableList()
-                            history.remove(packageName)
-                            history.add(0, packageName)
-                            appPreferences().edit()
-                                .putString(KEY_RECENT_APPS, history.take(8).joinToString("|"))
-                                .apply()
-                        } catch (_: ActivityNotFoundException) {
-                            showToast("Unable to open ${info.loadLabel(packageManager)}")
-                        } catch (_: SecurityException) {
-                            showToast("Unable to open ${info.loadLabel(packageManager)}")
-                        }
-                        if (!launchStarted && !isFinishing) resetTileAnimations()
-                    }.start()
-            }.start()
+        AppTileAnimator.launch(tile) {
+            val packageName = info.activityInfo.packageName
+            val intent = Intent(Intent.ACTION_MAIN).apply {
+                setClassName(packageName, info.activityInfo.name)
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            try {
+                val options = ActivityOptions.makeScaleUpAnimation(
+                    tile, 0, 0, tile.width.coerceAtLeast(1), tile.height.coerceAtLeast(1)
+                )
+                startActivity(intent, options.toBundle())
+                appExecutor.execute {
+                    val history = appPreferences().getString(KEY_RECENT_APPS, "")
+                        .orEmpty().split("|").filter(String::isNotBlank).toMutableList()
+                    history.remove(packageName)
+                    history.add(0, packageName)
+                    appPreferences().edit()
+                        .putString(KEY_RECENT_APPS, history.take(8).joinToString("|"))
+                        .apply()
+                }
+            } catch (_: ActivityNotFoundException) {
+                showToast("Unable to open ${presentationCache.get(packageName)?.label ?: packageName}")
+                if (!isFinishing) resetTileAnimations()
+            } catch (_: SecurityException) {
+                showToast("Unable to open ${presentationCache.get(packageName)?.label ?: packageName}")
+                if (!isFinishing) resetTileAnimations()
+            }
+        }
     }
 
     private fun showAppsManager() {
-        val apps = sortApps(discoverApps())
-        if (apps.isEmpty()) {
-            showToast("No launchable apps were found")
-            return
-        }
-        val hidden = appPreferences().getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
-        AlertDialog.Builder(this)
-            .setTitle("Manage Apps")
-            .setItems(apps.map {
-                "${it.loadLabel(packageManager)}${if (it.activityInfo.packageName in hidden) " (Hidden)" else ""}"
-            }.toTypedArray()) { _, index ->
-                showQuickAppMenu(apps[index])
+        appExecutor.execute {
+            val apps = sortApps(discoverApps())
+            val hidden = appPreferences().getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
+            val labels = apps.map { presentationCache.label(applicationContext, it) }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (apps.isEmpty()) {
+                    showToast("No launchable apps were found")
+                    return@post
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("Manage Apps")
+                    .setItems(apps.mapIndexed { index, info ->
+                        "${labels[index]}${if (info.activityInfo.packageName in hidden) " (Hidden)" else ""}"
+                    }.toTypedArray()) { _, index ->
+                        showQuickAppMenu(apps[index])
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
             }
-            .setNegativeButton("Close", null)
-            .show()
+        }
     }
 
     private fun showWallpaperSettings() {
@@ -409,15 +493,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showQuickAppMenu(info: ResolveInfo) {
+        appExecutor.execute {
+            val hidden = appPreferences().getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty().toSet()
+            val profilePrefs = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
+            val pinned = (profilePrefs.getStringSet(profiles.pinnedKey(), null)
+                ?: appPreferences().getStringSet(KEY_PINNED_APPS, emptySet()).orEmpty()).toSet()
+            handler.post {
+                if (!isFinishing && !isDestroyed) showQuickAppMenu(info, hidden, pinned)
+            }
+        }
+    }
+
+    private fun showQuickAppMenu(info: ResolveInfo, hidden: Set<String>, pinned: Set<String>) {
         val packageName = info.activityInfo.packageName
-        val hidden = appPreferences().getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
         val profilePrefs = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
-        val pinned = (profilePrefs.getStringSet(profiles.pinnedKey(), null)
-            ?: appPreferences().getStringSet(KEY_PINNED_APPS, emptySet()).orEmpty())
         val isHidden = packageName in hidden
         val isPinned = packageName in pinned
         AlertDialog.Builder(this)
-            .setTitle(info.loadLabel(packageManager))
+            .setTitle(presentationCache.get(packageName)?.label ?: packageName)
             .setItems(
                 arrayOf(
                     "Open",
@@ -435,12 +528,14 @@ class MainActivity : AppCompatActivity() {
                         val updated = hidden.toMutableSet()
                         if (isHidden) updated.remove(packageName) else updated.add(packageName)
                         appPreferences().edit().putStringSet(KEY_HIDDEN_APPS, updated).apply()
+                        persistPackageLists()
                         refreshAppRows()
                     }
                     2 -> {
                         val updated = pinned.toMutableSet()
                         if (isPinned) updated.remove(packageName) else updated.add(packageName)
                         profilePrefs.edit().putStringSet(profiles.pinnedKey(), updated).apply()
+                        persistPackageLists()
                         refreshAppRows()
                     }
                     3 -> renameApp(info)
@@ -457,10 +552,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun renameApp(info: ResolveInfo) {
         val packageName = info.activityInfo.packageName
+        appExecutor.execute {
+            val savedName = appPreferences().getString("name_$packageName", null)
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                showRenameAppDialog(info, savedName)
+            }
+        }
+    }
+
+    private fun showRenameAppDialog(info: ResolveInfo, savedName: String?) {
+        val packageName = info.activityInfo.packageName
         val input = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             setSingleLine(true)
-            setText(appPreferences().getString("name_$packageName", info.loadLabel(packageManager).toString()))
+            setText(savedName ?: presentationCache.get(packageName)?.label ?: packageName)
             setSelection(text.length)
         }
         AlertDialog.Builder(this)
@@ -470,6 +576,7 @@ class MainActivity : AppCompatActivity() {
                 val name = input.text.toString().trim()
                 if (name.isNotEmpty()) {
                     appPreferences().edit().putString("name_$packageName", name).apply()
+                    presentationCache.remove(packageName)
                     refreshAppRows()
                 } else {
                     showToast("App name cannot be empty")
@@ -480,18 +587,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun moveApp(info: ResolveInfo, direction: Int) {
-        val order = sortApps(discoverApps()).map { it.activityInfo.packageName }.toMutableList()
-        val index = order.indexOf(info.activityInfo.packageName)
-        val target = index + direction
-        if (index !in order.indices || target !in order.indices) {
-            showToast("App is already at that end of the list")
-            return
+        appExecutor.execute {
+            val order = sortApps(discoverApps()).map { it.activityInfo.packageName }.toMutableList()
+            val index = order.indexOf(info.activityInfo.packageName)
+            val target = index + direction
+            if (index !in order.indices || target !in order.indices) {
+                handler.post { showToast("App is already at that end of the list") }
+                return@execute
+            }
+            val displaced = order[target]
+            order[target] = order[index]
+            order[index] = displaced
+            appPreferences().edit().putString(KEY_APP_ORDER, order.joinToString("|")).apply()
+            refreshAppRows()
         }
-        val displaced = order[target]
-        order[target] = order[index]
-        order[index] = displaced
-        appPreferences().edit().putString(KEY_APP_ORDER, order.joinToString("|")).apply()
-        refreshAppRows()
     }
 
     private fun buildControlCenter() {
@@ -513,12 +622,11 @@ class MainActivity : AppCompatActivity() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(6), dp(8), dp(6), dp(2))
         })
-        val currentPreset = PictureSettingsStore.preset(this)
+        val currentPreset = selectedPicturePreset
         val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         PictureSettingsStore.presets.forEach { preset ->
             val button = panelButton(preset, active = preset == currentPreset, minHeight = 50) {
-                val settings = PictureSettingsStore.applyPreset(this, preset)
-                shaderEngine.setAdjustments(settings)
+                applyPicturePreset(preset)
                 buildControlCenter()
             }
             presetRow.addView(button, LinearLayout.LayoutParams(0, dp(50), 1f).apply {
@@ -527,7 +635,7 @@ class MainActivity : AppCompatActivity() {
         }
         controlPanelContent.addView(presetRow)
 
-        val settings = PictureSettingsStore.load(this)
+        val settings = pictureAdjustments
         addPictureSlider("Brightness", settings.brightness, 50, 150)
         addPictureSlider("Contrast", settings.contrast, 50, 150)
         addPictureSlider("Saturation", settings.saturation, 0, 200)
@@ -562,9 +670,10 @@ class MainActivity : AppCompatActivity() {
         addPanelButton("Wallpaper Category\n$category") { showWallpaperSettings() }
         addPanelButton("Wallpaper Source\n${wallpaperModeLabel()}") { toggleWallpaperMode() }
         addPanelButton("Ambient Timer\n${ambientTimeoutLabel()}") { showAmbientTimeoutOptions() }
-        addPanelButton("Auto Time Mode\n${if (AutoTimeMode.isEnabled(this)) "ON" else "OFF"}") {
-            val enabled = !AutoTimeMode.isEnabled(this)
-            AutoTimeMode.setEnabled(this, enabled)
+        addPanelButton("Auto Time Mode\n${if (autoTimeEnabled) "ON" else "OFF"}") {
+            val enabled = !autoTimeEnabled
+            autoTimeEnabled = enabled
+            appExecutor.execute { AutoTimeMode.setEnabled(this, enabled) }
             if (enabled) applyAutoTimeMood()
             scheduleAutoTimeMode()
             buildControlCenter()
@@ -620,8 +729,7 @@ class MainActivity : AppCompatActivity() {
                     val adjusted = ((progress + minimum) / 100f).coerceIn(0f, 2f)
                     display.text = "$label  ${"%.2f".format(adjusted)}"
                     if (fromUser) {
-                        PictureSettingsStore.save(this@MainActivity, PictureSettingsStore.preferenceKey(label), adjusted)
-                        shaderEngine.setAdjustments(PictureSettingsStore.load(this@MainActivity))
+                        updatePictureAdjustment(label, adjusted)
                     }
                 }
                 override fun onStartTrackingTouch(seekBar: SeekBar) = Unit
@@ -759,18 +867,17 @@ class MainActivity : AppCompatActivity() {
         btnProfile.text = profiles.name(id)
         updateGreeting()
         refreshAppRows()
+        persistPackageLists()
         loadWallpaperFromPreferences()
         refreshControlCenter()
     }
 
     private fun showPicturePresets() {
-        val active = PictureSettingsStore.preset(this)
+        val active = selectedPicturePreset
         AlertDialog.Builder(this)
             .setTitle("Picture Preset · $active")
             .setItems(PictureSettingsStore.presets.toTypedArray()) { _, index ->
-                shaderEngine.setAdjustments(
-                    PictureSettingsStore.applyPreset(this, PictureSettingsStore.presets[index])
-                )
+                applyPicturePreset(PictureSettingsStore.presets[index])
                 refreshControlCenter()
             }
             .setNegativeButton("Cancel", null)
@@ -778,20 +885,42 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWallpaperSwitcher() {
-        val local = try {
-            if (hasVideoPermission()) WallpaperLibrary.scanLocalDownloads(this) else emptyMap()
-        } catch (_: SecurityException) {
+        if (!hasVideoPermission()) {
             showToast("Video access is required to read wallpapers from Download/")
             requestVideoPermissionIfNeeded()
             return
-        } catch (_: IllegalArgumentException) {
-            showToast("Unable to scan Download/ for wallpapers")
-            return
         }
-        val localVideos = WallpaperLibrary.localDownloadNames.mapNotNull { name ->
-            local[name]?.let { name to it }
+        appExecutor.execute {
+            val result = try {
+                val local = scanLocalWallpapers()
+                val localVideos = WallpaperLibrary.localDownloadNames.mapNotNull { name ->
+                    local[name]?.let { name to it }
+                }
+                val category = selectedWallpaperCategory()
+                val library = WallpaperLibrary.scan(this).filter {
+                    category == "All" || it.category == category
+                }
+                localVideos to library
+            } catch (_: SecurityException) {
+                null
+            } catch (_: IllegalArgumentException) {
+                null
+            }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (result == null) {
+                    showToast("Unable to scan Download/ for wallpapers")
+                    return@post
+                }
+                showWallpaperChoices(result.first, result.second)
+            }
         }
-        val libraryVideos = discoverVideoPlaylist()
+    }
+
+    private fun showWallpaperChoices(
+        localVideos: List<Pair<String, WallpaperVideo>>,
+        libraryVideos: List<WallpaperVideo>
+    ) {
         if (localVideos.isEmpty() && libraryVideos.isEmpty()) {
             showToast("No readable wallpapers found in Download/ or Pictures/wallpapers")
             requestVideoPermissionIfNeeded()
@@ -846,18 +975,23 @@ class MainActivity : AppCompatActivity() {
             requestVideoPermissionIfNeeded()
             return
         }
-        val videos = discoverVideoPlaylist(category)
-        if (videos.isEmpty()) {
-            showToast("No wallpapers assigned to $category; keeping the current wallpaper")
-            return
-        }
-        val selected = if (category == "All") {
+        appExecutor.execute {
+            val videos = discoverVideoPlaylist(category)
             val current = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
-            videos.firstOrNull { it.uri != current } ?: videos.first()
-        } else {
-            videos.first()
+            val selected = if (category == "All") {
+                videos.firstOrNull { it.uri != current } ?: videos.firstOrNull()
+            } else {
+                videos.firstOrNull()
+            }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (selected == null) {
+                    showToast("No wallpapers assigned to $category; keeping the current wallpaper")
+                } else {
+                    selectVideoWallpaper(selected.uri, selected.title)
+                }
+            }
         }
-        selectVideoWallpaper(selected.uri, selected.title)
     }
 
     private fun selectedWallpaperCategory(): String =
@@ -888,28 +1022,36 @@ class MainActivity : AppCompatActivity() {
             requestVideoPermissionIfNeeded()
             return
         }
-        val name = "aurora_bg_$index.mp4"
-        val local = try {
-            WallpaperLibrary.scanLocalDownloads(this)
-        } catch (_: SecurityException) {
-            showToast("Video access is required to read Download/$name")
-            requestVideoPermissionIfNeeded()
-            return
+        appExecutor.execute {
+            val local = try {
+                scanLocalWallpapers()
+            } catch (_: SecurityException) {
+                null
+            }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (local == null) {
+                    showToast("Video access is required to read Download/aurora_bg_$index.mp4")
+                    requestVideoPermissionIfNeeded()
+                    return@post
+                }
+                val name = "aurora_bg_$index.mp4"
+                val selected = local[name]
+                val wallpaper = selected ?: local["aurora_bg.mp4"]
+                if (wallpaper == null) {
+                    showToast("$name missing in Download/")
+                    return@post
+                }
+                WallpaperManagerHelper.saveLocalWallpaper(this, wallpaper.uri, index, profiles.activeId)
+                if (selected == null) {
+                    loadVideo(wallpaper.uri)
+                    showToast("$name missing in Download/; using aurora_bg.mp4")
+                } else {
+                    loadVideo(wallpaper.uri, "Wallpaper $index selected")
+                }
+                refreshControlCenter()
+            }
         }
-        val selected = local[name]
-        val wallpaper = selected ?: local["aurora_bg.mp4"]
-        if (wallpaper == null) {
-            showToast("$name missing in Download/")
-            return
-        }
-        WallpaperManagerHelper.saveLocalWallpaper(this, wallpaper.uri, index, profiles.activeId)
-        if (selected == null) {
-            loadVideo(wallpaper.uri)
-            showToast("$name missing in Download/; using aurora_bg.mp4")
-        } else {
-            loadVideo(wallpaper.uri, "Wallpaper $index selected")
-        }
-        refreshControlCenter()
     }
 
     private fun selectNextLocalWallpaper() {
@@ -917,27 +1059,36 @@ class MainActivity : AppCompatActivity() {
             requestVideoPermissionIfNeeded()
             return
         }
-        val local = try {
-            WallpaperLibrary.scanLocalDownloads(this)
-        } catch (_: SecurityException) {
-            showToast("Video access is required to read wallpapers from Download/")
-            requestVideoPermissionIfNeeded()
-            return
-        }
-        val available = (1..3).filter { "aurora_bg_$it.mp4" in local }
-        if (available.isEmpty()) {
-            if ("aurora_bg.mp4" in local) {
-                WallpaperManagerHelper.saveLiveWallpaper(this, local.getValue("aurora_bg.mp4").uri, profiles.activeId)
-                loadVideo(local.getValue("aurora_bg.mp4").uri, "aurora_bg.mp4 selected")
-                refreshControlCenter()
-            } else {
-                showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, aurora_bg_3.mp4, aurora_bg_4.mp4, or aurora_bg.mp4 in Download/")
+        appExecutor.execute {
+            val local = try {
+                scanLocalWallpapers()
+            } catch (_: SecurityException) {
+                null
             }
-            return
+            val current = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
+            val available = local?.let { map -> (1..3).filter { "aurora_bg_$it.mp4" in map } }.orEmpty()
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (local == null) {
+                    showToast("Video access is required to read wallpapers from Download/")
+                    requestVideoPermissionIfNeeded()
+                    return@post
+                }
+                if (available.isEmpty()) {
+                    val default = local["aurora_bg.mp4"]
+                    if (default != null) {
+                        WallpaperManagerHelper.saveLiveWallpaper(this, default.uri, profiles.activeId)
+                        loadVideo(default.uri, "aurora_bg.mp4 selected")
+                        refreshControlCenter()
+                    } else {
+                        showToast("No aurora_bg_1.mp4, aurora_bg_2.mp4, aurora_bg_3.mp4, aurora_bg_4.mp4, or aurora_bg.mp4 in Download/")
+                    }
+                    return@post
+                }
+                val next = available.firstOrNull { it > (current ?: 0) } ?: available.first()
+                selectLocalWallpaper(next)
+            }
         }
-        val current = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
-        val next = available.firstOrNull { it > (current ?: 0) } ?: available.first()
-        selectLocalWallpaper(next)
     }
 
     private fun selectAnimatedWallpaper() {
@@ -966,94 +1117,150 @@ class MainActivity : AppCompatActivity() {
         }
 
     private fun loadWallpaperFromPreferences() {
+        appExecutor.execute {
+            val plan = resolveWallpaperLoadPlan()
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                when {
+                    plan.requestPermission -> {
+                        showWallpaperFallback()
+                        requestVideoPermissionIfNeeded()
+                    }
+                    plan.static -> plan.uri?.let(::applyStaticWallpaper) ?: showAnimatedBackground()
+                    plan.uri != null -> loadVideo(plan.uri)
+                    else -> showWallpaperFallback()
+                }
+                plan.message?.let(::showToast)
+            }
+        }
+    }
+
+    private fun resolveWallpaperLoadPlan(): WallpaperLoadPlan {
         when (WallpaperManagerHelper.mode(this, profiles.activeId)) {
             WallpaperManagerHelper.MODE_STATIC -> {
                 val uri = WallpaperManagerHelper.staticWallpaperUri(this, profiles.activeId)
-                if (uri != null) applyStaticWallpaper(uri) else showAnimatedBackground()
+                return WallpaperLoadPlan(uri = uri, static = true)
             }
             WallpaperManagerHelper.MODE_VIDEO -> {
                 if (!hasVideoPermission()) {
-                    showWallpaperFallback()
-                    requestVideoPermissionIfNeeded()
-                    return
+                    return WallpaperLoadPlan(requestPermission = true)
                 }
                 val localIndex = WallpaperManagerHelper.localWallpaperIndex(this, profiles.activeId)
                 val local = try {
-                    WallpaperLibrary.scanLocalDownloads(this)
+                    scanLocalWallpapers()
                 } catch (_: SecurityException) {
-                    showWallpaperFallback()
-                    showToast("Video access is required to read wallpapers from Download/")
-                    requestVideoPermissionIfNeeded()
-                    return
+                    return WallpaperLoadPlan(
+                        message = "Video access is required to read wallpapers from Download/",
+                        requestPermission = true
+                    )
                 }
                 if (localIndex != null) {
                     val selectedLocal = local["aurora_bg_$localIndex.mp4"]
                     val selected = selectedLocal ?: local["aurora_bg.mp4"]
                     if (selected != null) {
-                        if (selectedLocal == null) {
-                            showToast("aurora_bg_$localIndex.mp4 missing in Download/; using aurora_bg.mp4")
-                        }
                         WallpaperManagerHelper.saveLocalWallpaper(
                             this,
                             selected.uri,
                             localIndex,
                             profiles.activeId
                         )
-                        loadVideo(selected.uri)
-                        return
+                        val message = if (selectedLocal == null) {
+                            "aurora_bg_$localIndex.mp4 missing in Download/; using aurora_bg.mp4"
+                        } else {
+                            null
+                        }
+                        return WallpaperLoadPlan(selected.uri, message)
                     }
-                    showToast("aurora_bg_$localIndex.mp4 missing in Download/")
-                } else {
-                    val savedUri = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
-                    if (savedUri == null) {
-                        val firstLocal = (1..3).firstNotNullOfOrNull { index ->
-                            local["aurora_bg_$index.mp4"]?.let { index to it }
-                        }
-                        if (firstLocal != null) {
-                            WallpaperManagerHelper.saveLocalWallpaper(
-                                this,
-                                firstLocal.second.uri,
-                                firstLocal.first,
-                                profiles.activeId
-                            )
-                            loadVideo(firstLocal.second.uri)
-                            return
-                        }
-                        local["aurora_bg.mp4"]?.let { video ->
-                            WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
-                            loadVideo(video.uri)
-                            return
-                        }
+                }
+                val savedUri = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
+                if (savedUri == null) {
+                    val firstLocal = (1..3).firstNotNullOfOrNull { index ->
+                        local["aurora_bg_$index.mp4"]?.let { index to it }
+                    }
+                    if (firstLocal != null) {
+                        WallpaperManagerHelper.saveLocalWallpaper(
+                            this, firstLocal.second.uri, firstLocal.first, profiles.activeId
+                        )
+                        return WallpaperLoadPlan(
+                            firstLocal.second.uri,
+                            localIndex?.let { "aurora_bg_$it.mp4 missing in Download/" }
+                        )
+                    }
+                    local["aurora_bg.mp4"]?.let { video ->
+                        WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
+                        return WallpaperLoadPlan(
+                            video.uri,
+                            localIndex?.let { "aurora_bg_$it.mp4 missing in Download/" }
+                        )
                     }
                 }
                 val playlist = discoverVideoPlaylist()
-                val saved = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
-                val selected = playlist.firstOrNull { it.uri == saved } ?: playlist.firstOrNull()
+                val selected = playlist.firstOrNull { it.uri == savedUri } ?: playlist.firstOrNull()
                 if (selected != null) {
                     WallpaperManagerHelper.saveLiveWallpaper(this, selected.uri, profiles.activeId)
-                    loadVideo(selected.uri)
-                } else if (saved != null) {
-                    loadVideo(saved)
-                    showToast(
-                        "No wallpapers assigned to ${selectedWallpaperCategory()}; keeping the current wallpaper"
+                    return WallpaperLoadPlan(
+                        selected.uri,
+                        if (localIndex != null) "aurora_bg_$localIndex.mp4 missing in Download/" else null
                     )
-                } else {
-                    showWallpaperFallback()
-                    showToast("No wallpapers found for ${selectedWallpaperCategory()}")
                 }
+                if (savedUri != null) {
+                    return WallpaperLoadPlan(
+                        savedUri,
+                        listOfNotNull(
+                            localIndex?.let { "aurora_bg_$it.mp4 missing in Download/" },
+                            "No wallpapers assigned to ${selectedWallpaperCategory()}; keeping the current wallpaper"
+                        ).joinToString(" ")
+                    )
+                }
+                return WallpaperLoadPlan(
+                    message = listOfNotNull(
+                        localIndex?.let { "aurora_bg_$it.mp4 missing in Download/" },
+                        "No wallpapers found for ${selectedWallpaperCategory()}"
+                    ).joinToString(" ")
+                )
             }
-            else -> showAnimatedBackground()
+            else -> return WallpaperLoadPlan()
         }
+    }
+
+    private fun scanLocalWallpapers(): Map<String, WallpaperVideo> {
+        val local = WallpaperLibrary.scanLocalDownloads(this)
+        if (nativeWallpaperIndex.isNotEmpty()) {
+            return local.filterKeys { it in nativeWallpaperIndex }
+        }
+        return local
     }
 
     private fun loadVideo(uri: Uri, successMessage: String? = null) {
         bgImage.visibility = View.GONE
         bgAurora.visibility = View.GONE
-        shaderEngine.setAdjustments(PictureSettingsStore.load(this))
+        shaderEngine.setAdjustments(pictureAdjustments)
         shaderEngine.play(uri)
         if (successMessage != null) {
             handler.postDelayed({ showToast(successMessage) }, 450L)
         }
+    }
+
+    private fun applyPicturePreset(preset: String) {
+        val adjustments = PictureSettingsStore.adjustmentsForPreset(preset)
+        pictureAdjustments = adjustments
+        selectedPicturePreset = preset
+        shaderEngine.setAdjustments(adjustments)
+        appExecutor.execute { PictureSettingsStore.applyPreset(this, preset) }
+    }
+
+    private fun updatePictureAdjustment(label: String, value: Float) {
+        val current = pictureAdjustments
+        pictureAdjustments = when (label) {
+            "Brightness" -> current.copy(brightness = value)
+            "Contrast" -> current.copy(contrast = value)
+            "Saturation" -> current.copy(saturation = value)
+            "Sharpness" -> current.copy(sharpness = value)
+            else -> current.copy(blur = value)
+        }
+        shaderEngine.setAdjustments(pictureAdjustments)
+        val key = PictureSettingsStore.preferenceKey(label)
+        appExecutor.execute { PictureSettingsStore.save(this, key, value) }
     }
 
     private fun applyStaticWallpaper(uri: Uri) {
@@ -1106,6 +1313,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Pure Wallpaper Idle Timer")
             .setItems(options) { _, selected ->
                 appPreferences().edit().putLong(KEY_AMBIENT_TIMEOUT, values[selected]).apply()
+                ambientTimeoutMillis = values[selected]
                 resetIdleTimer()
                 refreshControlCenter()
             }
@@ -1114,7 +1322,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun ambientTimeoutLabel(): String {
-        val timeout = appPreferences().getLong(KEY_AMBIENT_TIMEOUT, 300_000L)
+        val timeout = ambientTimeoutMillis
         return when (timeout) {
             0L -> "Off"
             900_000L -> "15 min"
@@ -1126,8 +1334,7 @@ class MainActivity : AppCompatActivity() {
         lastInteractionAtMillis = System.currentTimeMillis()
         cancelIdleTimer()
         if (!activityResumed || ambientMode) return
-        val timeout = appPreferences().getLong(KEY_AMBIENT_TIMEOUT, 300_000L)
-            .takeIf { it in setOf(0L, 300_000L, 900_000L) } ?: 300_000L
+        val timeout = ambientTimeoutMillis
         if (timeout == 0L) return
         ambientRunnable = Runnable { startAmbientMode() }
         val remaining = (timeout - (System.currentTimeMillis() - lastInteractionAtMillis))
@@ -1172,7 +1379,28 @@ class MainActivity : AppCompatActivity() {
         for (index in 0 until rvDock.childCount) {
             val tile = rvDock.getChildAt(index)
             tile.animate().cancel()
-            tile.applyTvOSFocus(tile.hasFocus(), 1.05f)
+            tile.applyTvOSFocus(tile.hasFocus(), 1.12f)
+        }
+    }
+
+    private fun settleTileGrid() {
+        if (!::rvDock.isInitialized) return
+        for (index in 0 until rvDock.childCount) {
+            AppTileAnimator.settle(rvDock.getChildAt(index))
+        }
+    }
+
+    private fun persistPackageLists() {
+        appExecutor.execute {
+            val preferences = appPreferences()
+            val profilePreferences = getSharedPreferences(PROFILE_PREFS, MODE_PRIVATE)
+            val pinned = profilePreferences.getStringSet(profiles.pinnedKey(), null)
+                ?: preferences.getStringSet(KEY_PINNED_APPS, emptySet()).orEmpty()
+            RustCore.savePackageLists(
+                File(filesDir, "app-package-lists.json"),
+                pinned,
+                preferences.getStringSet(KEY_HIDDEN_APPS, emptySet()).orEmpty()
+            )
         }
     }
 
@@ -1210,7 +1438,7 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleAutoTimeMode() {
         autoTimeRunnable?.let(handler::removeCallbacks)
         autoTimeRunnable = null
-        if (!activityResumed || !AutoTimeMode.isEnabled(this)) return
+        if (!activityResumed || !autoTimeEnabled) return
         autoTimeRunnable = Runnable {
             applyAutoTimeMood()
             scheduleAutoTimeMode()
@@ -1219,14 +1447,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyAutoTimeMood() {
-        if (!AutoTimeMode.isEnabled(this)) return
+        if (!autoTimeEnabled) return
         val (category, preset) = AutoTimeMode.currentMood(Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
         appPreferences().edit().putString(KEY_WALLPAPER_CATEGORY, category).apply()
-        shaderEngine.setAdjustments(PictureSettingsStore.applyPreset(this, preset))
-        val video = discoverVideoPlaylist().firstOrNull()
-        if (video != null && video.uri != WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)) {
-            WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
-            loadVideo(video.uri)
+        applyPicturePreset(preset)
+        appExecutor.execute {
+            val video = discoverVideoPlaylist().firstOrNull()
+            val saved = WallpaperManagerHelper.savedVideoUri(this, profiles.activeId)
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (video != null && video.uri != saved) {
+                    WallpaperManagerHelper.saveLiveWallpaper(this, video.uri, profiles.activeId)
+                    loadVideo(video.uri)
+                }
+            }
         }
         refreshControlCenter()
     }
@@ -1254,22 +1488,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRecentApps() {
-        val recent = appPreferences().getString(KEY_RECENT_APPS, "")
-            .orEmpty().split("|").filter(String::isNotBlank)
-        val apps = recent.mapNotNull { packageName ->
-            allApps.firstOrNull { it.activityInfo.packageName == packageName }
-        }
-        if (apps.isEmpty()) {
-            showToast("No recent apps")
-            return
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Recent Apps")
-            .setItems(apps.map { it.loadLabel(packageManager) }.toTypedArray()) { _, index ->
-                launchApp(apps[index], currentFocus ?: rvDock)
+        val availableApps = allApps
+        appExecutor.execute {
+            val recent = appPreferences().getString(KEY_RECENT_APPS, "")
+                .orEmpty().split("|").filter(String::isNotBlank)
+            val apps = recent.mapNotNull { packageName ->
+                availableApps.firstOrNull { it.activityInfo.packageName == packageName }
             }
-            .setNegativeButton("Close", null)
-            .show()
+            val labels = apps.map { presentationCache.label(applicationContext, it) }
+            handler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (apps.isEmpty()) {
+                    showToast("No recent apps")
+                    return@post
+                }
+                AlertDialog.Builder(this)
+                    .setTitle("Recent Apps")
+                    .setItems(labels.toTypedArray()) { _, index ->
+                        launchApp(apps[index], currentFocus ?: rvDock)
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        }
     }
 
     private fun registerScreenReceiver() {

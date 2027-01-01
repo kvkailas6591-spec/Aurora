@@ -2,5 +2,6 @@
 local.properties
 build/
 **/build/
+/rust-core/target/
 .idea/
 *.iml
